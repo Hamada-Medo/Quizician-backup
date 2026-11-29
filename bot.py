@@ -1279,7 +1279,7 @@ _analytics_backup_msg_id: int | None = None
 # like lecture-answer XP can fire dozens of times a minute and would
 # otherwise risk hitting Telegram's rate limits.
 _last_analytics_backup_at: float = 0.0
-ANALYTICS_BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))  # seconds
+ANALYTICS_BACKUP_MIN_INTERVAL = 300  # seconds
 
 # ── Local-disk debounce for the hot answer path ──────────────────
 # save_analytics() itself (deepcopy + atomic write of the WHOLE file, every
@@ -2244,6 +2244,50 @@ async def _notify_admin_sync_failure(app, what: str, error):
     except Exception as notify_err:
         print(f"ADMIN SYNC-FAILURE NOTIFY ERROR ({what}):", notify_err)
 
+_BACKUP_ALERT_LAST: dict = {}        # key -> monotonic time of the last backup-problem DM (rate limit)
+_BACKUP_LAST_OK: dict = {}           # key -> time.time() of the last successful channel upload
+_BACKUP_PROC_START = time.time()
+
+async def _backup_alert(bot, key: str, reason) -> None:
+    """DMs ADMIN_ID when a channel backup can't be built/uploaded or is being skipped, at most once every
+    6 hours per backup. Before this, every one of these paths only print()ed, so backups could stay dead
+    for days while local saves kept working. Never raises."""
+    print(f"BACKUP ALERT ({key}): {reason}")
+    if not ADMIN_ID or bot is None:
+        return
+    now = time.monotonic()
+    if now - _BACKUP_ALERT_LAST.get(key, -1e9) < 6 * 3600:
+        return
+    _BACKUP_ALERT_LAST[key] = now
+    try:
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(f"⚠️ <b>Channel backup problem: {html.escape(key)}</b>\n"
+                  f"<code>{html.escape(str(reason))[:600]}</code>\n\n"
+                  "Local files are still being saved, but the pinned channel backup is NOT updating. "
+                  "Do not restart the bot until this is fixed — a restart restores the (old) pinned backup over local data."),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        print(f"BACKUP ALERT NOTIFY ERROR ({key}): {e}")
+
+def _backup_watchdog_reason(key: str, local_file: str, restore_ok: bool):
+    """None if the backup looks healthy, else a short reason string. 'Unhealthy' = the local data file
+    changed more than 30 min after the last successful upload (or after boot) and nothing was uploaded since."""
+    try:
+        mtime = os.path.getmtime(local_file)
+    except OSError:
+        return None
+    last_ok = _BACKUP_LAST_OK.get(key, _BACKUP_PROC_START)
+    if mtime <= last_ok + 1800 or time.time() - last_ok <= 1800:
+        return None
+    mins = int((time.time() - last_ok) / 60)
+    if not restore_ok:
+        return f"startup restore failed, so uploads are blocked (RESTORE_OK[{key}]=False); last upload {mins} min ago"
+    if key in _BACKUP_PENDING:
+        return f"uploads keep being throttled/deferred (interval check); last upload {mins} min ago"
+    return f"no upload has succeeded for {mins} min although local data changed — check the logs for BACKUP ERROR / PIN ERROR / TRAILING"
+
 # ═══════════════════════════════════════════════════════════════
 # UNIVERSITY-SPLIT CHANNEL BACKUPS (analytics / settings / lecture results /
 # mistakes bank)
@@ -2346,6 +2390,7 @@ async def backup_analytics_to_channel(context, force: bool = False):
         return
     if not RESTORE_OK["analytics"]:
         print("ANALYTICS BACKUP SKIPPED — last restore failed, refusing to overwrite the channel backup.")
+        await _backup_alert(context.bot, "analytics", "backups are blocked because the startup restore failed (RESTORE_OK is False) — restart only after checking /health")
         return
     now = time.monotonic()
     repair = _backup_take_force("analytics")   # a pin repair from the reconcile job bypasses the "unchanged" check too
@@ -2354,7 +2399,12 @@ async def backup_analytics_to_channel(context, force: bool = False):
         _backup_defer("analytics", backup_analytics_to_channel)
         return   # backed up recently enough — local save_analytics() already has the latest data
     _last_analytics_backup_at = now
-    data = _build_university_zip("analytics", _split_user_dict_by_university(ANALYTICS))
+    try:
+        data = _build_university_zip("analytics", _split_user_dict_by_university(ANALYTICS))
+    except Exception as e:
+        await _backup_alert(context.bot, "analytics", f"couldn't build the backup zip: {type(e).__name__}: {e}")
+        _backup_defer("analytics", backup_analytics_to_channel)
+        return
     if not repair and _backup_is_duplicate("analytics", data):
         return   # nothing changed since the last upload
     try:
@@ -2365,6 +2415,7 @@ async def backup_analytics_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("ANALYTICS BACKUP ERROR:", e)
+        await _backup_alert(context.bot, "analytics", f"upload failed: {type(e).__name__}: {e}")
         _backup_defer("analytics", backup_analytics_to_channel)   # retry later instead of waiting for the next change
         return
     try:
@@ -2375,6 +2426,7 @@ async def backup_analytics_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("ANALYTICS PIN ERROR:", e)
+        await _backup_alert(context.bot, "analytics", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
     # Previous backups are no longer deleted — every one ever taken stays
     # in the channel, timestamped, so /restore can offer a choice and a
     # bad backup never wipes out the only copy of a good one. The pin
@@ -2496,7 +2548,7 @@ _settings_backup_msg_id: int | None = None
 
 # Channel mirror debounce — separate from the local-disk debounce below.
 _last_settings_backup_at: float = 0.0
-SETTINGS_BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))  # seconds
+SETTINGS_BACKUP_MIN_INTERVAL = 300  # seconds
 
 # ── Local-disk debounce for the hot settings paths ────────────────
 # save_settings() itself (deepcopy + atomic write of EVERY user's settings,
@@ -2839,6 +2891,7 @@ async def backup_settings_to_channel(context, force: bool = False):
         return
     if not RESTORE_OK["settings"]:
         print("SETTINGS BACKUP SKIPPED — last restore failed, refusing to overwrite the channel backup.")
+        await _backup_alert(context.bot, "settings", "backups are blocked because the startup restore failed (RESTORE_OK is False) — restart only after checking /health")
         return
     now = time.monotonic()
     repair = _backup_take_force("settings")   # a pin repair from the reconcile job bypasses the "unchanged" check too
@@ -2847,7 +2900,12 @@ async def backup_settings_to_channel(context, force: bool = False):
         _backup_defer("settings", backup_settings_to_channel)
         return   # backed up recently enough — local save_settings() already has the latest data
     _last_settings_backup_at = now
-    data = _build_university_zip("settings", _split_user_dict_by_university(SETTINGS))
+    try:
+        data = _build_university_zip("settings", _split_user_dict_by_university(SETTINGS))
+    except Exception as e:
+        await _backup_alert(context.bot, "settings", f"couldn't build the backup zip: {type(e).__name__}: {e}")
+        _backup_defer("settings", backup_settings_to_channel)
+        return
     if not repair and _backup_is_duplicate("settings", data):
         return
     try:
@@ -2858,6 +2916,7 @@ async def backup_settings_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("SETTINGS BACKUP ERROR:", e)
+        await _backup_alert(context.bot, "settings", f"upload failed: {type(e).__name__}: {e}")
         _backup_defer("settings", backup_settings_to_channel)   # retry later instead of waiting for the next change
         return
     try:
@@ -2868,6 +2927,7 @@ async def backup_settings_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("SETTINGS PIN ERROR:", e)
+        await _backup_alert(context.bot, "settings", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
     # Previous backups are no longer deleted — see the analytics backup
     # function's comment for why.
     _settings_backup_msg_id = sent.message_id
@@ -2943,7 +3003,7 @@ _lecture_results_backup_msg_id: int | None = None
 # Same debounce pattern as analytics/settings — local save always
 # happens immediately; only the channel mirror is throttled.
 _last_lecture_results_backup_at: float = 0.0
-LECTURE_RESULTS_BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))  # seconds
+LECTURE_RESULTS_BACKUP_MIN_INTERVAL = 300  # seconds
 
 def _lr_key(year: str, lecture_key: str) -> str:
     """LECTURE_RESULTS is one shared file across all years — prefix with
@@ -3058,6 +3118,7 @@ async def backup_lecture_results_to_channel(context, force: bool = False):
         return
     if not RESTORE_OK["lecture_results"]:
         print("LECTURE RESULTS BACKUP SKIPPED — last restore failed, refusing to overwrite the channel backup.")
+        await _backup_alert(context.bot, "lecture_results", "backups are blocked because the startup restore failed (RESTORE_OK is False) — restart only after checking /health")
         return
     now = time.monotonic()
     repair = _backup_take_force("lecture_results")   # a pin repair from the reconcile job bypasses the "unchanged" check too
@@ -3070,8 +3131,13 @@ async def backup_lecture_results_to_channel(context, force: bool = False):
     # The Daily Quiz leaderboard rides in the same zip as one extra member.
     # _read_university_backup only looks at the per-university members, so
     # older code reading this zip simply ignores it.
-    data = _build_university_zip("lecture_results", _split_lecture_results_by_university(),
-                                 extra_members=[(DAILY_LEADERBOARD_ZIP_MEMBER, _daily_leaderboard_payload())])
+    try:
+        data = _build_university_zip("lecture_results", _split_lecture_results_by_university(),
+                                     extra_members=[(DAILY_LEADERBOARD_ZIP_MEMBER, _daily_leaderboard_payload())])
+    except Exception as e:
+        await _backup_alert(context.bot, "lecture_results", f"couldn't build the backup zip: {type(e).__name__}: {e}")
+        _backup_defer("lecture_results", backup_lecture_results_to_channel)
+        return
     if not repair and _backup_is_duplicate("lecture_results", data):
         return
     try:
@@ -3082,6 +3148,7 @@ async def backup_lecture_results_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("LECTURE RESULTS BACKUP ERROR:", e)
+        await _backup_alert(context.bot, "lecture_results", f"upload failed: {type(e).__name__}: {e}")
         _backup_defer("lecture_results", backup_lecture_results_to_channel)   # retry later instead of waiting for the next change
         _daily_lb_backup_pending = True
         return
@@ -3093,6 +3160,7 @@ async def backup_lecture_results_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("LECTURE RESULTS PIN ERROR:", e)
+        await _backup_alert(context.bot, "lecture_results", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
     # Previous backups are no longer deleted — see the analytics backup
     # function's comment for why.
     _lecture_results_backup_msg_id = sent.message_id
@@ -3277,7 +3345,7 @@ _mistakes_bank_backup_msg_id: int | None = None
 
 # Channel mirror debounce — separate from the local-disk debounce below.
 _last_mistakes_bank_backup_at: float = 0.0
-MISTAKES_BANK_BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))  # seconds
+MISTAKES_BANK_BACKUP_MIN_INTERVAL = 300  # seconds
 
 # ── Local-disk debounce for the hot mistakes-bank path ─────────────
 # save_mistakes_bank() (deepcopy + atomic write of EVERY user's mistakes,
@@ -3340,6 +3408,7 @@ async def backup_mistakes_bank_to_channel(context, force: bool = False):
         return
     if not RESTORE_OK["mistakes_bank"]:
         print("MISTAKES BANK BACKUP SKIPPED — last restore failed, refusing to overwrite the channel backup.")
+        await _backup_alert(context.bot, "mistakes_bank", "backups are blocked because the startup restore failed (RESTORE_OK is False) — restart only after checking /health")
         return
     now = time.monotonic()
     repair = _backup_take_force("mistakes_bank")   # a pin repair from the reconcile job bypasses the "unchanged" check too
@@ -3348,7 +3417,12 @@ async def backup_mistakes_bank_to_channel(context, force: bool = False):
         _backup_defer("mistakes_bank", backup_mistakes_bank_to_channel)
         return   # backed up recently enough — local save_mistakes_bank() already has the latest data
     _last_mistakes_bank_backup_at = now
-    data = _build_university_zip("mistakes_bank", _split_mistakes_by_university())
+    try:
+        data = _build_university_zip("mistakes_bank", _split_mistakes_by_university())
+    except Exception as e:
+        await _backup_alert(context.bot, "mistakes_bank", f"couldn't build the backup zip: {type(e).__name__}: {e}")
+        _backup_defer("mistakes_bank", backup_mistakes_bank_to_channel)
+        return
     if not repair and _backup_is_duplicate("mistakes_bank", data):
         return
     try:
@@ -3359,6 +3433,7 @@ async def backup_mistakes_bank_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("MISTAKES BANK BACKUP ERROR:", e)
+        await _backup_alert(context.bot, "mistakes_bank", f"upload failed: {type(e).__name__}: {e}")
         _backup_defer("mistakes_bank", backup_mistakes_bank_to_channel)   # retry later instead of waiting for the next change
         return
     try:
@@ -3369,6 +3444,7 @@ async def backup_mistakes_bank_to_channel(context, force: bool = False):
         )
     except Exception as e:
         print("MISTAKES BANK PIN ERROR:", e)
+        await _backup_alert(context.bot, "mistakes_bank", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
     # Previous backups are no longer deleted — see the analytics backup
     # function's comment for why.
     _mistakes_bank_backup_msg_id = sent.message_id
@@ -6268,7 +6344,7 @@ REPORT_THREADS: dict = load_report_threads()   # group_message_id -> {"user_id",
 
 _report_threads_backup_msg_id: int | None = None
 _last_report_threads_backup_at: float = 0.0
-REPORT_THREADS_BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))   # seconds — same debounce as mistakes bank; local save is never throttled
+REPORT_THREADS_BACKUP_MIN_INTERVAL = 300   # seconds — same debounce as mistakes bank; local save is never throttled
 
 async def backup_report_threads_to_channel(context, force: bool = False):
     global _report_threads_backup_msg_id, _last_report_threads_backup_at
@@ -10440,10 +10516,37 @@ async def _run_backup_now(context: ContextTypes.DEFAULT_TYPE) -> str:
     await backup_storage_to_channel(context)
     for y in configured_years():
         await backup_quiz_to_channel(context, y)
+    # The four per-user data backups (analytics / settings / lecture results / mistakes bank) were never part of
+    # /backup_now. They're forced here (throttle bypassed). A backup that is blocked because its startup restore
+    # failed is reported, NOT unblocked: pushing local data over a pin we couldn't read could destroy the good copy.
+    data_lines = []
+    for key, label, fn in (
+        ("analytics",       "Analytics",       backup_analytics_to_channel),
+        ("settings",        "Settings",        backup_settings_to_channel),
+        ("lecture_results", "Lecture results", backup_lecture_results_to_channel),
+        ("mistakes_bank",   "Mistakes bank",   backup_mistakes_bank_to_channel),
+    ):
+        if not RESTORE_OK.get(key, True):
+            data_lines.append(f"📌 {label}: ⛔ متوقف — الـ restore فشل وقت التشغيل (شوف /health)")
+            continue
+        before = _BACKUP_LAST_OK.get(key, 0.0)
+        _BACKUP_PENDING.pop(key, None)
+        try:
+            await fn(context, force=True)
+        except Exception as e:
+            data_lines.append(f"📌 {label}: فشل — {type(e).__name__}: {e}")
+            continue
+        if key in _BACKUP_PENDING:   # the function deferred itself = its zip build or upload failed
+            _BACKUP_PENDING.pop(key, None)
+            data_lines.append(f"📌 {label}: فشل — شوف تنبيه الأدمن / اللوج")
+        elif _BACKUP_LAST_OK.get(key, 0.0) > before:
+            data_lines.append(f"📌 {label}: تم ✅")
+        else:
+            data_lines.append(f"📌 {label}: مفيش تغيير من آخر باك أب")
     lines = [
         "✅ اتعمل باك أب دلوقتي.",
         f"📌 Storage group: {'تم' if STORAGE_BACKUP_STATE.get('backup_msg_id') else 'مش متظبط STORAGE_GROUP_ID'}",
-    ]
+    ] + data_lines
     for y in YEAR_ORDER:
         if not year_channel_id(y):
             lines.append(f"📌 {year_label(y)}: مش متظبط لسه (مفيش channel_id)")
@@ -21900,7 +22003,7 @@ async def all_nicknames_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════
 # RAILWAY EFFICIENCY — fewer/lighter channel backups (network egress) and a
 # leaner process (memory). Everything is tunable from Railway variables:
-#   BACKUP_MIN_INTERVAL        seconds between uploads of each data backup (default 600)
+#   (data backups are throttled to one upload per 300 s each — fixed in code, no env variable)
 #   SESSIONS_BACKUP_INTERVAL   same for the live-sessions backup (default 300 — a restored session re-sends its expected question, so a slightly stale backup self-heals)
 #   STORAGE_BACKUP_MIN_INTERVAL users/storage/stats zip (default 600)
 #   BACKUP_RECONCILE_INTERVAL  how often pins are checked (default 300)
@@ -21909,7 +22012,7 @@ async def all_nicknames_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # _backup_trailing_job, so the LAST change is never left un-backed-up; identical
 # content is never uploaded twice; and a clean shutdown force-uploads everything.
 # ═══════════════════════════════════════════════════════════════
-BACKUP_MIN_INTERVAL = int(os.environ.get("BACKUP_MIN_INTERVAL", "600"))
+BACKUP_MIN_INTERVAL = 300
 
 try:   # glibc only: fewer malloc arenas = much less RSS growth when worker threads (to_thread) allocate
     import ctypes, ctypes.util
@@ -22032,6 +22135,7 @@ async def _send_backup_doc(bot, key: str, data, **kwargs):
     finally:
         _backup_close(data)
     _BACKUP_LAST_HASH[key] = digest
+    _BACKUP_LAST_OK[key] = time.time()
     today = datetime.now(DAILY_QUIZ_TZ).strftime("%Y-%m-%d")
     if _EGRESS_TODAY["day"] != today:
         _EGRESS_TODAY["day"], _EGRESS_TODAY["by"] = today, {}
@@ -24284,6 +24388,462 @@ async def import_analytics_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode=ParseMode.HTML,
     )
 
+# ═══════════════════════════════════════════════════════════════
+# BACKUP ZIP IMPORT — send the daily export zip (quizician_backup_YYYY-MM-DD.zip, the one the bot posts to
+# ERROR_LOG_GROUP_ID at 03:00 Cairo) to the bot in a private chat and use it to restore data.
+#
+# Who: SUPERADMIN_IDS only. How: just send the zip (its name must start with "quizician_backup"), or reply to
+# any zip with /import_backup. The bot reads it, shows what it would change, and waits for a button:
+#   🔀 Merge   — keeps everything currently live and only brings back what the zip has that is newer/missing
+#                (new users, better records, fixed nicknames, missing mistakes...). The safe default.
+#   ♻️ Replace — makes settings/analytics/lecture results/mistakes bank/users EXACTLY what the zip holds
+#                (second confirmation first, it shows how many live users would be dropped).
+# Used files: settings, analytics, lecture_results, mistakes_bank, users, stats_history (stats are always merged).
+# Quiz indexes, sessions, storage and report threads are NOT touched — those restore from their own channels.
+#
+# Before applying, the bot DMs back a "quizician_backup_before_import_<time>.zip" of the current data — send it
+# back (and tap Replace) to undo. After applying, everything is saved locally, RESTORE_OK is set for the four
+# channel backups, and they're force-uploaded so the pinned backups hold the imported data (otherwise the next
+# restart would restore the old pin over it).
+# ═══════════════════════════════════════════════════════════════
+_IMPORT_ZIP_NAME_RE = re.compile(r"^quizician_backup.*\.zip$", re.I)
+_IMPORT_MEMBERS = ("settings.json", "analytics.json", "lecture_results.json",
+                   "mistakes_bank.json", "users.json", "stats_history.json")
+_IMPORT_MAX_UNZIPPED = 200 * 1024 * 1024
+_IMPORT_PENDING_TTL = 30 * 60
+_IMPORT_PENDING: dict = {}      # creator user_id -> {"data": validated payload, "name": str, "ts": float}
+IMPORT_CB = "impbk"
+
+def _imp_num(x, default=0.0) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+def _imp_nick_ok(nick) -> bool:
+    n = str(nick)
+    return _nickname_problem(n) is None and not _contains_vulgar_word(n)
+
+def _import_parse_zip(raw: bytes) -> dict:
+    """{member name: parsed JSON} for the importable files found in the zip. Runs in a worker thread (it only
+    builds new objects from bytes, never touches live data)."""
+    if not zipfile.is_zipfile(BytesIO(raw)):
+        raise ValueError("that isn't a zip file")
+    out = {}
+    with zipfile.ZipFile(BytesIO(raw)) as zf:
+        infos = {os.path.basename(i.filename): i for i in zf.infolist() if not i.is_dir()}
+        if sum(i.file_size for i in infos.values()) > _IMPORT_MAX_UNZIPPED:
+            raise ValueError("the zip is too large once unpacked")
+        for name in _IMPORT_MEMBERS:
+            info = infos.get(name)
+            if info is None:
+                continue
+            try:
+                out[name] = json.loads(zf.read(info).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                raise ValueError(f"{name} isn't valid JSON ({e})")
+    return out
+
+def _import_validate(parsed: dict) -> tuple:
+    """(usable payload, notes about skipped files). A file whose structure looks wrong is skipped, never half-applied."""
+    data, notes = {}, []
+    s = parsed.get("settings.json")
+    if s is not None:
+        if isinstance(s, dict) and s and all(isinstance(v, dict) for v in s.values()):
+            data["settings"] = s
+        else:
+            notes.append("settings.json skipped (empty or unexpected structure)")
+    a = parsed.get("analytics.json")
+    if a is not None:
+        clean = _clean_analytics_dict(a) if isinstance(a, dict) else {}
+        if clean:
+            data["analytics"] = clean
+        else:
+            notes.append("analytics.json skipped (empty or unexpected structure)")
+    lr = parsed.get("lecture_results.json")
+    if lr is not None:
+        if isinstance(lr, dict) and lr and all(isinstance(v, dict) for v in lr.values()):
+            data["lecture_results"] = lr
+        else:
+            notes.append("lecture_results.json skipped (empty or unexpected structure)")
+    mb = parsed.get("mistakes_bank.json")
+    if mb is not None:
+        clean = [m for m in mb if _is_valid_mistake_entry(m)] if isinstance(mb, list) else []
+        if clean:
+            data["mistakes"] = clean
+        else:
+            notes.append("mistakes_bank.json skipped (empty or unexpected structure)")
+    us = parsed.get("users.json")
+    if us is not None:
+        ids = {u for u in us if isinstance(u, (int, str)) and not isinstance(u, bool)} if isinstance(us, list) else set()
+        if ids:
+            data["users"] = ids
+        else:
+            notes.append("users.json skipped (empty or unexpected structure)")
+    st = parsed.get("stats_history.json")
+    if st is not None:
+        if isinstance(st, dict) and (st.get("days") or st.get("weeks")):
+            data["stats"] = st
+        else:
+            notes.append("stats_history.json skipped (empty or unexpected structure)")
+    return data, notes
+
+# ── merge planners: each builds the NEW value without touching live data and returns (new_value, stats) ──
+def _imp_merge_settings(z: dict) -> tuple:
+    new = dict(SETTINGS)
+    added = nick_fixed = filled = 0
+    skip_keys = {"nickname", "banned_until", "ban_reason", "daily_quiz_last_date"}   # bans: live state wins, never revived
+    for uid, ze in z.items():
+        ce = SETTINGS.get(uid)
+        if not isinstance(ce, dict):
+            new[uid] = copy.deepcopy(ze)
+            added += 1
+            continue
+        m, changed = copy.deepcopy(ce), False
+        for k, v in ze.items():
+            if k in skip_keys:
+                continue
+            if k not in m or (m[k] is None and v is not None):
+                m[k] = copy.deepcopy(v)
+                changed = True
+        zn, cn = ze.get("nickname"), m.get("nickname")
+        if zn and _imp_nick_ok(zn) and (not cn or not _imp_nick_ok(cn)):
+            m["nickname"] = zn
+            nick_fixed += 1
+            changed = True
+        zd, cd = ze.get("daily_quiz_last_date"), m.get("daily_quiz_last_date")
+        if zd and (not cd or str(zd) > str(cd)):
+            m["daily_quiz_last_date"] = zd
+            changed = True
+        if changed:
+            new[uid] = m
+            filled += 1
+    return new, {"zip": len(z), "added": added, "nick_fixed": nick_fixed, "filled": filled}
+
+def _imp_merge_analytics(z: dict) -> tuple:
+    new = dict(ANALYTICS)
+    added = refreshed = 0
+    def rank(e):   # counters only grow, so "more answered" = the more complete history; xp, then last active break ties
+        return (_imp_num(e.get("lecture_questions_answered")), _imp_num(e.get("xp")), str(e.get("last_active_date") or ""))
+    for uid, ze in z.items():
+        ce = ANALYTICS.get(uid)
+        if not isinstance(ce, dict):
+            new[uid] = copy.deepcopy(ze)
+            added += 1
+        elif rank(ze) > rank(ce):
+            new[uid] = copy.deepcopy(ze)
+            refreshed += 1
+    return new, {"zip": len(z), "added": added, "refreshed": refreshed}
+
+def _imp_merge_lecture_results(z: dict) -> tuple:
+    new = {lk: (dict(rows) if isinstance(rows, dict) else rows) for lk, rows in LECTURE_RESULTS.items()}
+    lectures_added = rows_added = rows_better = 0
+    def rank(r):
+        return (_imp_num(r.get("attempts")), _imp_num(r.get("best_pct")))
+    for lk, zrows in z.items():
+        crows = new.get(lk)
+        if not isinstance(crows, dict):
+            new[lk] = copy.deepcopy(zrows)
+            lectures_added += 1
+            continue
+        for uid, zr in zrows.items():
+            cr = crows.get(uid)
+            if not isinstance(cr, dict):
+                crows[uid] = copy.deepcopy(zr)
+                rows_added += 1
+            elif isinstance(zr, dict) and rank(zr) > rank(cr):
+                crows[uid] = copy.deepcopy(zr)
+                rows_better += 1
+    return new, {"zip": len(z), "lectures_added": lectures_added, "rows_added": rows_added, "rows_better": rows_better}
+
+def _imp_mistake_key(m: dict) -> tuple:
+    return (str(m.get("user_id")), str(m.get("mid")), str(m.get("year")), _entry_type(m))
+
+def _imp_merge_mistakes(z: list) -> tuple:
+    seen = {_imp_mistake_key(m) for m in MISTAKES_BANK if isinstance(m, dict)}
+    extra = []
+    for m in z:
+        k = _imp_mistake_key(m)
+        if k not in seen:
+            seen.add(k)
+            extra.append(copy.deepcopy(m))
+    return list(MISTAKES_BANK) + extra, {"zip": len(z), "added": len(extra)}
+
+def _imp_merge_users(z: set) -> tuple:
+    extra = z - set(USERS)
+    return set(USERS) | extra, {"zip": len(z), "added": len(extra)}
+
+def _import_plan(mode: str, data: dict) -> tuple:
+    """(new values by file, stats by file) for 'merge' or 'replace'. Pure — nothing live is modified here."""
+    objs, st = {}, {}
+    if "settings" in data:
+        if mode == "replace":
+            objs["settings"], st["settings"] = copy.deepcopy(data["settings"]), {"zip": len(data["settings"])}
+        else:
+            objs["settings"], st["settings"] = _imp_merge_settings(data["settings"])
+    if "analytics" in data:
+        if mode == "replace":
+            objs["analytics"], st["analytics"] = copy.deepcopy(data["analytics"]), {"zip": len(data["analytics"])}
+        else:
+            objs["analytics"], st["analytics"] = _imp_merge_analytics(data["analytics"])
+    if "lecture_results" in data:
+        if mode == "replace":
+            objs["lecture_results"], st["lecture_results"] = copy.deepcopy(data["lecture_results"]), {"zip": len(data["lecture_results"])}
+        else:
+            objs["lecture_results"], st["lecture_results"] = _imp_merge_lecture_results(data["lecture_results"])
+    if "mistakes" in data:
+        if mode == "replace":
+            objs["mistakes"], st["mistakes"] = copy.deepcopy(data["mistakes"]), {"zip": len(data["mistakes"])}
+        else:
+            objs["mistakes"], st["mistakes"] = _imp_merge_mistakes(data["mistakes"])
+    if "users" in data:
+        if mode == "replace":
+            objs["users"], st["users"] = set(data["users"]), {"zip": len(data["users"])}
+        else:
+            objs["users"], st["users"] = _imp_merge_users(data["users"])
+    if "stats" in data:
+        days_new = len(set((data["stats"].get("days") or {}).keys()) - set(STATS_HISTORY.get("days", {}).keys()))
+        st["stats"] = {"days_new": days_new}
+    return objs, st
+
+def _import_replace_losses(data: dict) -> list:
+    """Human lines about what 'Replace' would throw away from the live data."""
+    lines = []
+    if "settings" in data:
+        n = len(set(SETTINGS) - set(data["settings"]))
+        if n: lines.append(f"⚙️ {n} settings entr{'y' if n == 1 else 'ies'} (users who registered after the zip) would be dropped")
+    if "analytics" in data:
+        n = len(set(ANALYTICS) - set(data["analytics"]))
+        if n: lines.append(f"🗄 {n} analytics user(s) that aren't in the zip would be dropped")
+    if "lecture_results" in data:
+        n = len(set(LECTURE_RESULTS) - set(data["lecture_results"]))
+        if n: lines.append(f"🏆 {n} lecture(s) of results that aren't in the zip would be dropped")
+    if "mistakes" in data:
+        d = len(MISTAKES_BANK) - len(data["mistakes"])
+        if d > 0: lines.append(f"🗑 the mistakes bank would shrink by {d} entries")
+    if "users" in data:
+        n = len(set(USERS) - set(data["users"]))
+        if n: lines.append(f"👥 {n} user id(s) would be dropped from users.json")
+    return lines
+
+def _import_summary_lines(st: dict, mode: str) -> list:
+    L = []
+    if "settings" in st:
+        s = st["settings"]
+        L.append(f"⚙️ <b>Settings</b> — zip has {s['zip']} users" + (
+            f" · +{s['added']} new · ✏️ {s['nick_fixed']} nicknames fixed · {s['filled']} filled in" if mode == "merge" else ""))
+    if "analytics" in st:
+        s = st["analytics"]
+        L.append(f"🗄 <b>Analytics</b> — zip has {s['zip']} users" + (
+            f" · +{s['added']} new · {s['refreshed']} refreshed (zip record is more complete)" if mode == "merge" else ""))
+    if "lecture_results" in st:
+        s = st["lecture_results"]
+        L.append(f"🏆 <b>Lecture results</b> — zip has {s['zip']} lectures" + (
+            f" · +{s['lectures_added']} lectures · +{s['rows_added']} rows · {s['rows_better']} better rows" if mode == "merge" else ""))
+    if "mistakes" in st:
+        s = st["mistakes"]
+        L.append(f"🗑 <b>Mistakes bank</b> — zip has {s['zip']} entries" + (f" · +{s['added']} missing here" if mode == "merge" else ""))
+    if "users" in st:
+        s = st["users"]
+        L.append(f"👥 <b>Users</b> — zip has {s['zip']} ids" + (f" · +{s['added']} new" if mode == "merge" else ""))
+    if "stats" in st:
+        L.append(f"📊 <b>Stats history</b> — {st['stats']['days_new']} day(s) not on file yet (always merged)")
+    return L
+
+def _import_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔀 Merge (keep current, add what's missing)", callback_data=f"{IMPORT_CB}:merge")],
+        [InlineKeyboardButton("♻️ Replace with the zip", callback_data=f"{IMPORT_CB}:replace")],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"{IMPORT_CB}:cancel")],
+    ])
+
+async def _import_stage(update: Update, context: ContextTypes.DEFAULT_TYPE, doc) -> None:
+    """Downloads + validates the zip and shows the preview with the Merge / Replace / Cancel buttons."""
+    msg, uid = update.effective_message, update.effective_user.id
+    note = await msg.reply_text("⏳ Reading the backup zip…")
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        parsed = await asyncio.to_thread(_import_parse_zip, raw)
+        data, notes = _import_validate(parsed)
+        if not data:
+            raise ValueError("none of the data files in it looked usable" + (": " + "; ".join(notes) if notes else ""))
+    except Exception as e:
+        await note.edit_text(f"❌ Couldn't use that zip: {html.escape(str(e))}", parse_mode=ParseMode.HTML)
+        return
+    _IMPORT_PENDING[uid] = {"data": data, "name": doc.file_name or "backup.zip", "ts": time.time()}
+    _objs, st = _import_plan("merge", data)
+    lines = [f"📦 <b>Backup zip:</b> <code>{html.escape(doc.file_name or 'backup.zip')}</code>", "",
+             "If you tap <b>Merge</b>, this happens:"] + _import_summary_lines(st, "merge")
+    if "mistakes" in data:
+        lines.append("<i>(Mistakes already cleared since the zip was made can come back.)</i>")
+    for n in notes:
+        lines.append(f"⚠️ {html.escape(n)}")
+    lines += ["", "Before anything changes I'll send you a zip of the current data (your undo copy)."]
+    await note.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_import_keyboard())
+
+async def _import_apply(context: ContextTypes.DEFAULT_TYPE, mode: str, uid: int) -> str:
+    """Applies the staged import. Returns the result text. Raises ValueError for 'expired'; any other exception
+    means nothing was applied (the undo zip is sent first, and the in-memory swap has no awaits in it)."""
+    global _analytics_dirty, _settings_dirty, _mistakes_bank_dirty
+    pend = _IMPORT_PENDING.pop(uid, None)
+    if not pend or time.time() - pend["ts"] > _IMPORT_PENDING_TTL:
+        raise ValueError("That import expired — send the zip again.")
+    data = pend["data"]
+
+    # 1. undo copy of the CURRENT data, DM'd to the Creator before anything changes (same file layout as the export)
+    stamp = datetime.now(DAILY_QUIZ_TZ).strftime("%Y-%m-%d_%H%M")
+    snap = BytesIO()
+    with zipfile.ZipFile(snap, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fname, obj in (("settings.json", SETTINGS), ("analytics.json", ANALYTICS),
+                           ("lecture_results.json", LECTURE_RESULTS), ("mistakes_bank.json", MISTAKES_BANK),
+                           ("users.json", sorted(USERS, key=str)), ("stats_history.json", STATS_HISTORY)):
+            zf.writestr(fname, json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+    snap.seek(0)
+    await context.bot.send_document(
+        chat_id=uid,
+        document=InputFile(snap, filename=f"quizician_backup_before_import_{stamp}.zip"),
+        caption="↩️ Your data right before the import. To undo: send this zip back and tap ♻️ Replace.",
+    )
+
+    # 2. plan + swap into the live containers in place (no awaits between here and the end of the swap)
+    objs, st = _import_plan(mode, data)
+    if "settings" in objs:
+        SETTINGS.clear(); SETTINGS.update(objs["settings"])
+    if "analytics" in objs:
+        ANALYTICS.clear(); ANALYTICS.update(objs["analytics"])
+    if "lecture_results" in objs:
+        LECTURE_RESULTS.clear(); LECTURE_RESULTS.update(objs["lecture_results"])
+    if "mistakes" in objs:
+        MISTAKES_BANK[:] = objs["mistakes"]
+        _dedupe_strings(MISTAKES_BANK)
+        _intern_bank(MISTAKES_BANK)
+        _reindex_mistakes_bank()
+    if "users" in objs:
+        USERS.clear(); USERS.update(objs["users"])
+    if "stats" in data:
+        _merge_stats_history(data["stats"])
+    # the analytics copy of each nickname mirrors SETTINGS (see _update_telegram_name)
+    for k, e in ANALYTICS.items():
+        if isinstance(e, dict) and k in SETTINGS and isinstance(SETTINGS[k], dict):
+            e["nickname"] = SETTINGS[k].get("nickname")
+    try:
+        _backfill_xp_levels()
+    except Exception as e:
+        print("IMPORT BACKUP: xp backfill failed:", e)
+
+    # 3. save locally
+    await save_settings();         _settings_dirty = False
+    await save_analytics();        _analytics_dirty = False
+    await save_lecture_results()
+    await save_mistakes_bank();    _mistakes_bank_dirty = False
+    await save_users()
+
+    # 4. make the channel backups hold the imported data. The Creator vouches for this data, so the "restore failed,
+    #    backups blocked" flags are cleared, then each backup is force-uploaded (throttle bypassed).
+    for key in ("analytics", "settings", "lecture_results", "mistakes_bank"):
+        RESTORE_OK[key] = True
+    uploads = []
+    for label, fn in (("analytics", backup_analytics_to_channel), ("settings", backup_settings_to_channel),
+                      ("lecture results", backup_lecture_results_to_channel), ("mistakes bank", backup_mistakes_bank_to_channel)):
+        try:
+            await fn(context, force=True)
+        except Exception as e:
+            uploads.append(f"⚠️ {label} channel backup failed: {html.escape(str(e))}")
+    try:
+        await backup_storage_to_channel(context, force=True)   # users + stats history ride in the Storage zip
+    except Exception as e:
+        uploads.append(f"⚠️ storage channel backup failed: {html.escape(str(e))}")
+
+    summary = _import_summary_lines(st, mode)
+    await admin_log(context, "📥 Backup zip imported",
+                    f"{'♻️ Replace' if mode == 'replace' else '🔀 Merge'} — <code>{html.escape(pend['name'])}</code>\n" + "\n".join(summary))
+    done = "♻️ <b>Replaced</b>" if mode == "replace" else "🔀 <b>Merged</b>"
+    out = [f"✅ {done} — saved locally and pushed to the backup channels.", ""] + summary
+    out += uploads
+    out += ["", "↩️ The undo zip was sent above."]
+    return "\n".join(out)
+
+async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A zip named quizician_backup*.zip sent by the Creator in a private chat (see _BackupZipFilter)."""
+    await _import_stage(update, context, update.message.document)
+    raise ApplicationHandlerStop
+
+async def import_backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/import_backup — reply to a backup zip with it (for zips whose name doesn't start with quizician_backup)."""
+    if not is_creator(update):
+        return
+    reply = update.message.reply_to_message
+    doc = reply.document if reply else None
+    if not doc:
+        await update.message.reply_text(
+            "Send me the daily backup zip (quizician_backup_….zip) and I'll show you what it would change.\n"
+            "If the file has a different name, reply to it with /import_backup."
+        )
+        return
+    await _import_stage(update, context, doc)
+
+async def import_backup_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user if query else None
+    if not user or user.id not in SUPERADMIN_IDS:
+        if query:
+            await query.answer("Creator only.", show_alert=True)
+        raise ApplicationHandlerStop
+    action = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else ""
+    uid = user.id
+    pend = _IMPORT_PENDING.get(uid)
+    expired = (not pend) or (time.time() - pend["ts"] > _IMPORT_PENDING_TTL)
+    try:
+        if action == "cancel":
+            _IMPORT_PENDING.pop(uid, None)
+            await query.answer()
+            await query.edit_message_text("❎ Import cancelled — nothing was changed.")
+        elif expired:
+            _IMPORT_PENDING.pop(uid, None)
+            await query.answer("Expired", show_alert=True)
+            await query.edit_message_text("⌛ That import expired — send the zip again.")
+        elif action == "replace":
+            await query.answer()
+            losses = _import_replace_losses(pend["data"])
+            text = ["⚠️ <b>Replace</b> makes your live data exactly what this zip holds.", ""]
+            text += losses or ["Nothing live would be lost (the zip already contains everything)."]
+            text += ["", "I'll send you an undo zip first. Continue?"]
+            await query.edit_message_text(
+                "\n".join(text), parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("♻️ Yes, replace", callback_data=f"{IMPORT_CB}:replace_yes")],
+                    [InlineKeyboardButton("❌ Cancel", callback_data=f"{IMPORT_CB}:cancel")],
+                ]),
+            )
+        elif action in ("merge", "replace_yes"):
+            await query.answer("Importing…")
+            await query.edit_message_text("⏳ Importing… (sending your undo copy first)")
+            mode = "merge" if action == "merge" else "replace"
+            try:
+                result = await _import_apply(context, mode, uid)
+            except ValueError as e:
+                result = f"⌛ {html.escape(str(e))}"
+            except Exception as e:
+                print("IMPORT BACKUP ERROR:", e)
+                traceback.print_exc()
+                result = f"❌ Import failed: {html.escape(str(e))}\nIf the undo zip arrived above, the data may be partly changed — send it back and tap Replace."
+            await query.edit_message_text(result, parse_mode=ParseMode.HTML)
+        else:
+            await query.answer()
+    except BadRequest as e:
+        print("IMPORT BACKUP UI:", e)
+    raise ApplicationHandlerStop
+
+class _BackupZipFilter(filters.MessageFilter):
+    """A Creator's private-chat document named quizician_backup*.zip. Anything else falls through untouched."""
+    def filter(self, message) -> bool:
+        user, doc = message.from_user, message.document
+        if not user or not doc or message.chat.type != "private" or user.id not in SUPERADMIN_IDS:
+            return False
+        return bool(_IMPORT_ZIP_NAME_RE.match(doc.file_name or ""))
+
+
 async def _migrate_legacy_bookmarks_into_mistakes_bank() -> None:
     """One-time compatibility migration from the old bookmarks.json layout.
 
@@ -24658,7 +25218,13 @@ async def _reconcile_backups_job(context: ContextTypes.DEFAULT_TYPE):
             f"quiz_{y}", year_channel_id(y), QUIZ_BACKUP_MARKER,
             (lambda ctx, year=y: backup_quiz_to_channel(ctx, year)),
         ))
+    _wd_files = {"analytics": ANALYTICS_FILE, "settings": SETTINGS_FILE,
+                 "lecture_results": LECTURE_RESULTS_FILE, "mistakes_bank": MISTAKES_BANK_FILE}
     for key, group_id, marker, backup_fn in checks:
+        if key in _wd_files and group_id:
+            _why = _backup_watchdog_reason(key, _wd_files[key], RESTORE_OK.get(key, True))
+            if _why:
+                await _backup_alert(context.bot, key, _why)
         if not group_id or not RESTORE_OK.get(key, True):
             continue   # not configured, or restore already failed this session — leave it alone
         try:
@@ -25152,6 +25718,9 @@ app.add_handler(CommandHandler("unban",          unban_cmd))
 app.add_handler(CommandHandler("mystats",           mystats_cmd))
 app.add_handler(CommandHandler("restore_analytics", restore_analytics_cmd))
 app.add_handler(CommandHandler("import_analytics",  import_analytics_cmd))
+app.add_handler(CommandHandler("import_backup",     import_backup_cmd))
+app.add_handler(MessageHandler(_BackupZipFilter(), import_backup_doc), group=-1)
+app.add_handler(CallbackQueryHandler(import_backup_cb, pattern=r"^" + IMPORT_CB + ":"), group=-1)
 app.add_handler(CommandHandler("reset_analytics",   reset_analytics_cmd))
 app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 # Quiz channel
