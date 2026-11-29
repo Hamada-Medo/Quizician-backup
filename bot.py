@@ -25658,6 +25658,15 @@ async def _onboarding_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_nickname(real_uid) is not None and get_year_class(real_uid) in YEAR_CLASS_NUMBER:
         return
 
+    # The bot's own infrastructure chats (backup / storage / report / log groups, quiz channels) never get
+    # the nudge: whoever posts or taps there is still blocked from the bot's handlers (as before), but
+    # silently — the \"do /start first\" message belongs in the bot's DMs only.
+    _chat = update.effective_chat
+    if _chat is not None and _chat.id in _BOT_INFRA_CHAT_IDS:
+        if update.callback_query:
+            await update.callback_query.answer()
+        raise ApplicationHandlerStop
+
     text = "⚠️ لازم تعمل /start الأول وتسجل اسمك وسنتك/فرقتك قبل أي حاجة تانية."
     if update.callback_query:
         await update.callback_query.answer(text, show_alert=True)
