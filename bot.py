@@ -1279,7 +1279,7 @@ _analytics_backup_msg_id: int | None = None
 # like lecture-answer XP can fire dozens of times a minute and would
 # otherwise risk hitting Telegram's rate limits.
 _last_analytics_backup_at: float = 0.0
-ANALYTICS_BACKUP_MIN_INTERVAL = 300  # seconds
+ANALYTICS_BACKUP_MIN_INTERVAL = 600  # seconds
 
 # ── Local-disk debounce for the hot answer path ──────────────────
 # save_analytics() itself (deepcopy + atomic write of the WHOLE file, every
@@ -2419,11 +2419,7 @@ async def backup_analytics_to_channel(context, force: bool = False):
         _backup_defer("analytics", backup_analytics_to_channel)   # retry later instead of waiting for the next change
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=ANALYTICS_GROUP_ID,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, ANALYTICS_GROUP_ID, sent.message_id, _analytics_backup_msg_id, "analytics_")
     except Exception as e:
         print("ANALYTICS PIN ERROR:", e)
         await _backup_alert(context.bot, "analytics", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
@@ -2548,7 +2544,7 @@ _settings_backup_msg_id: int | None = None
 
 # Channel mirror debounce — separate from the local-disk debounce below.
 _last_settings_backup_at: float = 0.0
-SETTINGS_BACKUP_MIN_INTERVAL = 300  # seconds
+SETTINGS_BACKUP_MIN_INTERVAL = 600  # seconds
 
 # ── Local-disk debounce for the hot settings paths ────────────────
 # save_settings() itself (deepcopy + atomic write of EVERY user's settings,
@@ -2920,11 +2916,7 @@ async def backup_settings_to_channel(context, force: bool = False):
         _backup_defer("settings", backup_settings_to_channel)   # retry later instead of waiting for the next change
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=SETTINGS_GROUP_ID,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, SETTINGS_GROUP_ID, sent.message_id, _settings_backup_msg_id, "settings_")
     except Exception as e:
         print("SETTINGS PIN ERROR:", e)
         await _backup_alert(context.bot, "settings", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
@@ -3003,7 +2995,7 @@ _lecture_results_backup_msg_id: int | None = None
 # Same debounce pattern as analytics/settings — local save always
 # happens immediately; only the channel mirror is throttled.
 _last_lecture_results_backup_at: float = 0.0
-LECTURE_RESULTS_BACKUP_MIN_INTERVAL = 300  # seconds
+LECTURE_RESULTS_BACKUP_MIN_INTERVAL = 600  # seconds
 
 def _lr_key(year: str, lecture_key: str) -> str:
     """LECTURE_RESULTS is one shared file across all years — prefix with
@@ -3153,11 +3145,7 @@ async def backup_lecture_results_to_channel(context, force: bool = False):
         _daily_lb_backup_pending = True
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=LECTURE_RESULTS_GROUP_ID,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, LECTURE_RESULTS_GROUP_ID, sent.message_id, _lecture_results_backup_msg_id, "lecture_results_")
     except Exception as e:
         print("LECTURE RESULTS PIN ERROR:", e)
         await _backup_alert(context.bot, "lecture_results", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
@@ -3345,7 +3333,7 @@ _mistakes_bank_backup_msg_id: int | None = None
 
 # Channel mirror debounce — separate from the local-disk debounce below.
 _last_mistakes_bank_backup_at: float = 0.0
-MISTAKES_BANK_BACKUP_MIN_INTERVAL = 300  # seconds
+MISTAKES_BANK_BACKUP_MIN_INTERVAL = 600  # seconds
 
 # ── Local-disk debounce for the hot mistakes-bank path ─────────────
 # save_mistakes_bank() (deepcopy + atomic write of EVERY user's mistakes,
@@ -3437,11 +3425,7 @@ async def backup_mistakes_bank_to_channel(context, force: bool = False):
         _backup_defer("mistakes_bank", backup_mistakes_bank_to_channel)   # retry later instead of waiting for the next change
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=MISTAKES_BANK_GROUP_ID,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, MISTAKES_BANK_GROUP_ID, sent.message_id, _mistakes_bank_backup_msg_id, "mistakes_bank_")
     except Exception as e:
         print("MISTAKES BANK PIN ERROR:", e)
         await _backup_alert(context.bot, "mistakes_bank", f"file uploaded but pinning failed (the OLD backup stays pinned and is what a restart restores): {type(e).__name__}: {e}")
@@ -5521,11 +5505,12 @@ async def backup_storage_to_channel(context: ContextTypes.DEFAULT_TYPE, force: b
     # Save the message id immediately — pinning is a nice-to-have on top,
     # and its failure (e.g. bot isn't admin / lacks rights) must NOT stop
     # us from remembering this new message id.
+    _old_storage_msg_id = STORAGE_BACKUP_STATE.get("backup_msg_id")
     STORAGE_BACKUP_STATE["backup_msg_id"] = sent.message_id
     await save_storage_backup_state()
 
     try:
-        await context.bot.pin_chat_message(chat_id=STORAGE_GROUP_ID, message_id=sent.message_id, disable_notification=True)
+        await _pin_new_backup(context.bot, STORAGE_GROUP_ID, sent.message_id, _old_storage_msg_id, "quizician_storage_backup_")
     except Exception as e:
         print("STORAGE BACKUP PIN ERROR (message saved anyway, but won't be pinned — check bot is admin with pin rights):", e)
 
@@ -5800,11 +5785,12 @@ async def backup_quiz_to_channel(context: ContextTypes.DEFAULT_TYPE, year: str):
 
     # Persist the message id regardless of whether pinning succeeds, so we
     # don't resend a fresh document on every single addition.
+    _old_quiz_msg_id = QUIZ_BACKUP_STATE[year].get("backup_msg_id")
     QUIZ_BACKUP_STATE[year]["backup_msg_id"] = sent.message_id
     await save_quiz_backup_state(year)
 
     try:
-        await context.bot.pin_chat_message(chat_id=channel_id, message_id=sent.message_id, disable_notification=True)
+        await _pin_new_backup(context.bot, channel_id, sent.message_id, _old_quiz_msg_id, f"Quizician_Quiz_Backup_{year.upper()}_")
     except Exception as e:
         print(f"QUIZ BACKUP ({year}) PIN ERROR (message saved anyway, but won't be pinned — check bot is admin with pin rights):", e)
 
@@ -6374,11 +6360,7 @@ async def backup_report_threads_to_channel(context, force: bool = False):
         _backup_defer("report_threads", backup_report_threads_to_channel)   # retry later instead of waiting for the next change
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=REPORT_ISSUE_GROUP_ID,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, REPORT_ISSUE_GROUP_ID, sent.message_id, _report_threads_backup_msg_id, "report_threads_")
     except Exception as e:
         print("REPORT THREADS PIN ERROR:", e)
     # Previous backups are no longer deleted — see the analytics backup
@@ -6817,19 +6799,11 @@ async def backup_sessions_to_channel(context, force: bool = False) -> None:
         print("SESSIONS BACKUP ERROR:", e)
         return
     try:
-        await context.bot.pin_chat_message(
-            chat_id=SESSIONS_GROUP_ID, message_id=sent.message_id, disable_notification=True,
-        )
+        await _pin_new_backup(context.bot, SESSIONS_GROUP_ID, sent.message_id, _sessions_backup_msg_id, "sessions_")
     except Exception as e:
         print("SESSIONS PIN ERROR:", e)
     _last_sessions_backup_snapshot_json = as_json
-    old_msg_id = _sessions_backup_msg_id
-    _sessions_backup_msg_id = sent.message_id
-    if old_msg_id and old_msg_id != sent.message_id:
-        try:
-            await context.bot.delete_message(chat_id=SESSIONS_GROUP_ID, message_id=old_msg_id)
-        except Exception:
-            pass   # already gone, too old to delete, etc. — fine either way, next tick re-syncs
+    _sessions_backup_msg_id = sent.message_id   # the previous backup is unpinned (not deleted) by _pin_new_backup above
 
 async def restore_sessions_from_channel(app) -> None:
     global _sessions_backup_msg_id
@@ -9726,14 +9700,31 @@ LECTURE_BROADCASTS: dict = {}
 _lecture_broadcast_seq = 0
 
 def _can_broadcast_uid(uid: int) -> bool:
-    """Same rule as can_broadcast(): the superadmin or a university admin (year admins can't)."""
+    """Same rule as can_broadcast(): the superadmin or a university admin (year admins can't use /broadcast)."""
     return uid in SUPERADMIN_IDS or bool(admin_universities(uid))
+
+def _lecture_bc_years(uid: int) -> list:
+    """Years this admin may send the \"new lecture uploaded\" announcement to (the 📢 button under /add_lecture's
+    close message). Superadmin: every year. University admin: their university's years. YEAR admin (e.g.
+    Year 1 + Year 2): exactly the years they manage — they still have no /broadcast composer, only this
+    one-tap announcement to the year(s) they just uploaded a lecture to."""
+    if _can_broadcast_uid(uid):
+        return [y for y in _broadcast_audiences_for(uid) if y in YEAR_ORDER]
+    return list(admin_allowed_years(uid) or [])
+
+def _lecture_bc_recipients(year: str, uid: int) -> list:
+    """Recipients of that announcement: the year's students (locked year_class). Superadmin / university
+    admins keep the existing university narrowing; a year admin gets the year's users directly (the year
+    itself already pins the university, and the year is checked against _lecture_bc_years first)."""
+    if _can_broadcast_uid(uid):
+        return _broadcast_audience_user_ids(year, uid)
+    return _broadcast_audience_user_ids_all(year)
 
 def _lecture_broadcast_markup(admin_id: int, al_state: dict):
     """The 📢 button under a just-closed lecture's summary, or None if this admin can't broadcast
     to that year. The year audience is the users whose locked year_class is the lecture's year."""
     info = al_state.get("lec_bc")
-    if not info or not _can_broadcast_uid(admin_id) or info["year"] not in _broadcast_audiences_for(admin_id):
+    if not info or info["year"] not in _lecture_bc_years(admin_id):
         return None
     global _lecture_broadcast_seq
     _lecture_broadcast_seq += 1
@@ -9749,14 +9740,14 @@ async def _lecture_broadcast_callback(update: Update, context: ContextTypes.DEFA
     user_id = query.from_user.id
     cmd, _, tok = query.data.partition(":")
     item = LECTURE_BROADCASTS.get(int(tok)) if tok.isdigit() else None
-    if not item or item["admin"] != user_id or not _can_broadcast_uid(user_id):
+    if not item or item["admin"] != user_id or not _lecture_bc_years(user_id):
         await query.message.reply_text("⚠️ الزرار ده خلص (اتبعت قبل كده أو البوت اتعمله Restart).")
         return
     year = item["year"]
-    if year not in _broadcast_audiences_for(user_id):
+    if year not in _lecture_bc_years(user_id):
         await query.message.reply_text("🚫 مش مسموحلك تبعت للسنة دي.")
         return
-    recipients = _broadcast_audience_user_ids(year, user_id)
+    recipients = _lecture_bc_recipients(year, user_id)
     if cmd == "lbcask":
         if not recipients:
             await query.message.reply_text("⚠️ مفيش مستخدمين في السنة دي دلوقتي.")
@@ -9807,21 +9798,24 @@ async def _close_add_lecture(context: ContextTypes.DEFAULT_TYPE, real_uid: int, 
     # channel-authoring -END uses.
     await backup_quiz_to_channel(context, year)
     _ent = QUIZ_INDEX[year].get(current, {})
+    # The lecture's quick link (/start deep link straight to its preview screen) — shown under the close
+    # message AND put inside the broadcast announcement for the same lecture.
+    try:
+        _me = await context.bot.get_me()
+        _link = f"https://t.me/{_me.username}?start={_build_lecture_quicklink_payload(year, _lec_uid)}"
+    except Exception as e:   # the lecture is already closed and saved — never fail the close over the link
+        print("ADD_LECTURE quick link failed:", repr(e))
+        _link = None
     al_state["lec_bc"] = {
         "year": year,
         "text": f"تم رفع المحاضره الجديده:\n{html.escape(str(_ent.get('subject') or ''))} - "
-                f"{html.escape(str(_ent.get('name') or current))} 🔥🔥",
+                f"{html.escape(str(_ent.get('name') or current))} 🔥🔥"
+                + (f"\n\n🔗 <b>لينك سريع للمحاضرة:</b>\n{_link}" if _link else ""),
     }
     await admin_log(context, "📚 Lecture added",
                     f"{year_label(year)} — {html.escape(str(_ent.get('module', '')))} - {html.escape(str(_ent.get('subject', '')))}: {html.escape(str(current))}\n📝 {count} سؤال",
                     real_uid)
-    try:
-        _me = await context.bot.get_me()
-        _link = f"https://t.me/{_me.username}?start={_build_lecture_quicklink_payload(year, _lec_uid)}"
-        _link_block = f"\n\n🔗 <b>لينك سريع للمحاضرة:</b>\n{_link}"
-    except Exception as e:   # the lecture is already closed and saved — never fail the close over the link
-        print("ADD_LECTURE quick link failed:", repr(e))
-        _link_block = ""
+    _link_block = f"\n\n🔗 <b>لينك سريع للمحاضرة:</b>\n{_link}" if _link else ""
     return (
         f"✅ اتقفلت محاضرة <b>{current}</b> — {count} سؤال، وكلهم جاهزين للإرسال على طول "
         "(مفيش انتظار لإقفال بولات — الإجابات كانت معروفة من ساعة ما اتفورورد)." + _link_block,
@@ -21252,7 +21246,7 @@ def _fmt_day(day: str) -> str:
 def _add_days(day: str, n: int) -> str:
     return (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=n)).strftime("%Y-%m-%d")
 
-def _stats_all_time_block() -> str:
+def _stats_all_time_block(compact: bool = False) -> str:
     """Everything saved in STATS_HISTORY, summed. Day records are kept forever
     (only their per-day user id lists are dropped once a week is rolled), so
     this is exact for answers, lectures, quizzes, XP, … from the day tracking
@@ -21267,6 +21261,7 @@ def _stats_all_time_block() -> str:
     return _stats_block(
         f"♾️ All time — since {_fmt_day(first)} ({len(days)} day(s) saved)", agg,
         users_line=f"👥 Registered users: {_count_registered_users():,}",
+        compact=compact,
     )
 
 def _stats_year_name(y: str) -> str:
@@ -21275,19 +21270,22 @@ def _stats_year_name(y: str) -> str:
     except Exception:
         return y
 
-def _stats_one_liner(title: str, rec: dict) -> str:
-    return (f"{title}: ❓ {rec['answered']:,} ({_pct_str(rec['correct'], rec['answered'])}) · "
+def _stats_one_liner(title: str, rec: dict, compact: bool = False) -> str:
+    acc = "" if compact else f" ({_pct_str(rec['correct'], rec['answered'])})"
+    return (f"{title}: ❓ {rec['answered']:,}{acc} · "
             f"👤 {rec['active']:,} · 🎓 {rec['lectures']:,} · 💥 {rec['daily_done']:,}")
 
 def _stats_block(title: str, agg: dict | None, lectures_all_time: int | None = None, registered: bool = False,
-                 users_line: str | None = None) -> str:
-    """One analytics block for /health (a day, or a week)."""
+                 users_line: str | None = None, compact: bool = False) -> str:
+    """One analytics block for /health (a day, or a week). compact=True (used by /health) leaves out every
+    accuracy / correct-answer figure and the XP + achievements line; /stats keeps them."""
     if not agg or not agg.get("answered") and not agg.get("lectures") and not agg.get("daily_done"):
         return f"<b>{title}</b>\nNo activity recorded yet."
     a, c = agg["answered"], agg["correct"]
     days = max(agg.get("days", 1), 1)
     lines = [f"<b>{title}</b>"]
-    lines.append(f"❓ Questions answered: {a:,} (✅ {c:,} · {_pct_str(c, a)})"
+    lines.append(f"❓ Questions answered: {a:,}"
+                 + ("" if compact else f" (✅ {c:,} · {_pct_str(c, a)})")
                  + (f" · {a // days:,}/day" if days > 1 else ""))
     users = f"👤 Active users: {agg['active']:,}"
     if registered and agg.get("users_total"):
@@ -21298,23 +21296,26 @@ def _stats_block(title: str, agg: dict | None, lectures_all_time: int | None = N
         lec += f" (all-time: {lectures_all_time:,})"
     lines.append(lec)
     if agg["daily_done"]:
-        lines.append(f"💥 Daily Quiz completed: {agg['daily_done']:,} · avg {_pct_str(agg['daily_correct'], agg['daily_total'])}")
+        lines.append(f"💥 Daily Quiz completed: {agg['daily_done']:,}"
+                     + ("" if compact else f" · avg {_pct_str(agg['daily_correct'], agg['daily_total'])}"))
     if agg.get("custom_runs"):
         _cq = agg.get("custom_questions", 0)
         _speed = f" · {agg['custom_time'] / _cq:.1f}s/question" if _cq and agg.get("custom_time") else ""
-        lines.append(f"🎯 Custom Quizzes: {agg['custom_runs']:,} run(s) · {_cq:,} questions · "
-                     f"{_pct_str(agg.get('custom_correct', 0), _cq)}{_speed}")
+        lines.append(f"🎯 Custom Quizzes: {agg['custom_runs']:,} run(s) · {_cq:,} questions"
+                     + ("" if compact else f" · {_pct_str(agg.get('custom_correct', 0), _cq)}")
+                     + _speed)
     src = [f"{STATS_SOURCE_LABELS.get(k, k)} {v[0]:,}" for k, v in agg["src"].items() if v[0]]
     if src:
         lines.append("📊 By source: " + " · ".join(src))
-    yrs = [f"{_stats_year_name(k)} {v[0]:,} ({_pct_str(v[1], v[0])})"
+    yrs = [f"{_stats_year_name(k)} {v[0]:,}" + ("" if compact else f" ({_pct_str(v[1], v[0])})")
            for k, v in sorted(agg["year"].items()) if v[0]]
     if yrs:
         lines.append("🏫 By year: " + " · ".join(yrs))
     if agg["time_spent"]:
         per = f" (~{_fmt_time_spent(agg['time_spent'] / agg['active'])}/user)" if agg["active"] else ""
         lines.append(f"⏱ Time spent answering: {_fmt_time_spent(agg['time_spent'])}{per}")
-    lines.append(f"✨ XP awarded: {agg['xp']:,} · 🏅 Achievements: {agg['achievements']:,}")
+    if not compact:
+        lines.append(f"✨ XP awarded: {agg['xp']:,} · 🏅 Achievements: {agg['achievements']:,}")
     if max(agg["hours"]) > 0:
         h = max(range(24), key=lambda i: agg["hours"][i])
         lines.append(f"⏰ Peak hour: {datetime(2000, 1, 1, h).strftime('%I %p').lstrip('0')} ({agg['hours'][h]:,} answers)")
@@ -22104,12 +22105,28 @@ def _backup_fingerprint(data):
     data.seek(0)
     return h.hexdigest(), n
 
+class _NamelessBackupFile:
+    """Read-only view of a backup file object that deliberately has NO `.name` attribute.
+    A SpooledTemporaryFile still held in RAM reports `.name` as None, and python-telegram-bot's
+    InputFile does Path(obj.name) on any file object that has a `.name` -> on Python 3.12 that
+    raises "TypeError: argument should be a str or an os.PathLike object ... not 'NoneType'"
+    (this is what broke every zip-based channel backup). The filename is always passed to
+    InputFile explicitly, so hiding `.name` loses nothing."""
+    def __init__(self, f):
+        self._f = f
+    def read(self, *a):
+        return self._f.read(*a)
+    def seek(self, *a):
+        return self._f.seek(*a)
+    def tell(self):
+        return self._f.tell()
+
 def _backup_file(data):
-    """A readable, rewound file object for InputFile — BytesIO for bytes, the file itself otherwise."""
+    """A readable, rewound file object for InputFile — BytesIO for bytes, a name-less view of the file otherwise."""
     if isinstance(data, (bytes, bytearray, memoryview)):
         return BytesIO(data)
     data.seek(0)
-    return data
+    return _NamelessBackupFile(data)
 
 def _backup_close(data) -> None:
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -22142,6 +22159,34 @@ async def _send_backup_doc(bot, key: str, data, **kwargs):
     _EGRESS_TODAY["by"][key] = _EGRESS_TODAY["by"].get(key, 0) + size
     _stat_add("egress_bytes", size)
     return sent
+
+async def _pin_new_backup(bot, chat_id, new_msg_id, old_msg_id=None, name_prefix=None):
+    """Pins the new backup message, THEN unpins the previous backup pin (nothing is deleted).
+    Order matters: if pinning the new one fails (it raises, so the caller's existing except/alert
+    runs) the old backup stays pinned and is still what a restart restores — the chat is never
+    left with no pinned backup. The previous pin is found two ways: the remembered message id, and
+    the chat's currently pinned message when it's a document whose filename starts with
+    name_prefix (covers a restart that lost the id, and a stray older pin). Unpin failures
+    (already unpinned / message gone) are ignored."""
+    stale = set()
+    if old_msg_id:
+        stale.add(old_msg_id)
+    if name_prefix:
+        try:
+            pm = getattr(await bot.get_chat(chat_id), "pinned_message", None)
+            doc = getattr(pm, "document", None)
+            if pm is not None and doc is not None and (doc.file_name or "").startswith(name_prefix):
+                stale.add(pm.message_id)
+        except Exception as e:
+            print(f"BACKUP UNPIN — couldn't read the current pin in {chat_id}: {e}")
+    await bot.pin_chat_message(chat_id=chat_id, message_id=new_msg_id, disable_notification=True)
+    for mid in stale:
+        if mid == new_msg_id:
+            continue
+        try:
+            await bot.unpin_chat_message(chat_id=chat_id, message_id=mid)
+        except Exception as e:
+            print(f"BACKUP UNPIN — couldn't unpin old backup {mid} in {chat_id}: {e}")
 
 def _zip_member(zf, name: str, text: str) -> None:
     """Fixed timestamp => identical content gives byte-identical zips (so duplicates can be detected)."""
@@ -22404,6 +22449,39 @@ async def packages_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text[:4000], parse_mode=ParseMode.HTML)
 
 
+# Railway pricing used by the 💸 usage block of /health.
+RAILWAY_MEMORY_USD_PER_GB_SEC = 0.00000386
+RAILWAY_EGRESS_USD_PER_GB = 0.05
+_MEM_SAMPLE_SECONDS = 300   # the _memory_trim_job interval — each RSS sample stands for this many seconds
+
+def _usage_cost(recs) -> tuple:
+    """(memory_usd, egress_usd) for the given STATS_HISTORY day records. Memory = sum of the 5-minute RSS
+    samples (MB -> GB) x the seconds each sample covers x Railway's GB/sec price; egress = tracked
+    backup-upload bytes (1 GB = 1e9 bytes, same as the MB shown elsewhere) x Railway's GB price."""
+    mem_gb_sec = egress_gb = 0.0
+    for r in recs:
+        if not isinstance(r, dict):
+            continue
+        mem_gb_sec += float(r.get("mem_sum", 0.0) or 0.0) / 1024.0 * _MEM_SAMPLE_SECONDS
+        egress_gb += float(r.get("egress_bytes", 0) or 0) / 1e9
+    return mem_gb_sec * RAILWAY_MEMORY_USD_PER_GB_SEC, egress_gb * RAILWAY_EGRESS_USD_PER_GB
+
+def _usage_line(label: str, recs) -> str:
+    mem, egr = _usage_cost(recs)
+    return f"• {label}: <b>${mem + egr:,.4f}</b> (🧠 ${mem:,.4f} · 📤 ${egr:,.4f})"
+
+def _usage_block(today_key: str, today_rec: dict) -> str:
+    days = STATS_HISTORY["days"]
+    month = [r for d, r in days.items() if d.startswith(today_key[:7])]
+    return (
+        "💸 <b>Usage</b> (est. Railway cost)\n"
+        + _usage_line("Today", [today_rec]) + "\n"
+        + _usage_line("This month", month) + "\n"
+        + _usage_line(f"All time ({len(days)} day(s))", list(days.values())) + "\n"
+        + "<i>🧠 from the 5-min RAM samples × $0.00000386/GB·s · 📤 from tracked backup uploads × $0.05/GB "
+          "(other outbound traffic isn't counted, so treat it as a floor).</i>"
+    )
+
 async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin-only at-a-glance dashboard: is the bot up, how many users/
     lectures exist, whether each channel backup is currently trustworthy
@@ -22465,14 +22543,18 @@ async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     this_week = _week_agg(wk)
     prev_week = _week_agg(last_wk)
 
-    stats_text = (
-        _stats_block(f"📅 Today — {today_key}", today_agg, lectures_all_time=lectures_all_time, registered=True)
-        + (("\n\n" + _stats_one_liner("🕘 Yesterday", yday_rec)) if yday_rec else "")
-        + "\n\n" + _stats_block(f"🗓 This week — since {_fmt_day(wk)}", this_week)
-        + (("\n\n" + _stats_block(f"⏮ Last week — {_fmt_day(last_wk)} → {_fmt_day(_add_days(last_wk, 6))}", prev_week))
-           if prev_week else "")
-        + "\n\n" + _stats_all_time_block()
-    )
+    def _bq(t: str, expandable: bool = False) -> str:
+        """Telegram quote block. expandable=True shows a few lines with a tap-to-expand (keeps /health short)."""
+        return f"<blockquote{' expandable' if expandable else ''}>{t}</blockquote>"
+
+    stats_text = "\n".join(filter(None, (
+        _bq(_stats_block(f"📅 Today — {today_key}", today_agg, lectures_all_time=lectures_all_time, registered=True, compact=True)
+            + (("\n\n" + _stats_one_liner("🕘 Yesterday", yday_rec, compact=True)) if yday_rec else "")),
+        _bq(_stats_block(f"🗓 This week — since {_fmt_day(wk)}", this_week, compact=True), expandable=True),
+        (_bq(_stats_block(f"⏮ Last week — {_fmt_day(last_wk)} → {_fmt_day(_add_days(last_wk, 6))}", prev_week, compact=True),
+             expandable=True) if prev_week else ""),
+        _bq(_stats_all_time_block(compact=True), expandable=True),
+    )))
 
     _qz_all = sum(r.get("qz", 0) for r in STATS_HISTORY["days"].values())
     qz_line = (
@@ -22491,16 +22573,14 @@ async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + f"\n🧠 RAM: {_rss_mb():.0f} MB"
     )
     text = (
-        f"🟢 Bot: ONLINE\n"
-        f"👥 Users: {_count_registered_users()}\n"
-        f"{lecture_lines}\n\n"
-        f"{stats_text}\n\n"
-        f"💾 Backups:\n"
-        f"<code>{backup_lines}</code>\n\n"
-        f"⚠️ Active sessions (answered in last 10 min): {active_sessions}\n"
-        f"{qz_line}\n"
-        f"❌ Errors last 24h: {errors_24h}\n"
-        f"⏱ Uptime: {uptime}\n\n"
+        f"🟢 <b>Bot: ONLINE</b> · ⏱ {uptime}\n"
+        + _bq(f"👥 Users: {_count_registered_users()}\n{lecture_lines}") + "\n"
+        f"{stats_text}\n"
+        + _bq(f"💾 <b>Backups</b>\n<code>{backup_lines}</code>") + "\n"
+        + _bq(f"⚠️ Active sessions (answered in last 10 min): {active_sessions}\n"
+              f"{qz_line}\n"
+              f"❌ Errors last 24h: {errors_24h}") + "\n"
+        + _bq(_usage_block(today_key, today_rec)) + "\n"
         f"<i>Error count is since the last restart — it resets when the process does. "
         f"\"Today\" = Cairo day; weeks run Fri→Thu. Full history: /stats</i>"
     )
