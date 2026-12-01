@@ -1707,9 +1707,9 @@ def _lb_nav_row(prefix: str, page: int, pages: int) -> list:
     return row
 
 # ── Shared leaderboard row ──────────────────────────────────────────
-# Every board renders each entry the same way: the rank + nickname + level/title in a quote block,
+# Every board renders each entry the same way: the rank + nickname ▰ level/title in a BOLD quote block,
 # and the stats on the line under it:
-#     ▌🥇 Farah Level 0 - Beginner
+#     ▌🥇 Farah ▰ Lv 0 - Beginner
 #     — 23/23 · ⏱️ 1m 37s
 # LB_LTR is an invisible left-to-right mark put first in the quote and the stats line, so an Arabic
 # nickname doesn't flip the whole line to right-to-left (the rank/medal would jump to the wrong side).
@@ -1721,14 +1721,20 @@ def _lb_level_label(uid) -> str:
         level = int((ANALYTICS.get(str(uid), {}) or {}).get("level", 0) or 0)
     except (TypeError, ValueError):
         level = 0
-    return f"Level {level} - {_level_title(level)}"
+    return f"Lv {level} - {_level_title(level)}"
 
-def _lb_row(index: int, name: str, uid, stats: str) -> str:
+LB_NAME_SEP = "▰"   # between the nickname and the level in a board row
+
+def _lb_row(index: int, name: str, uid, stats: str, *, label: str | None = None,
+            mark: str = "", tail: str = "") -> str:
     """One leaderboard entry. `index` is the 0-based position on the whole board (not the page);
-    the top three get medals, everyone else "N."."""
+    the top three get medals, everyone else "N.". `label` overrides the level text (the /previewboard fake
+    users have no analytics entry); `mark` goes first inside the quote (the animation's ▶️) and `tail`
+    after the stats line (its ⬇️). Used by every board AND by the entry animation, so they always match."""
     rank = _LB_MEDALS.get(index, f"{index + 1}.")
-    return (f"<blockquote>{LB_LTR}{rank} {html.escape(str(name))} {html.escape(_lb_level_label(uid))}</blockquote>"
-            f"{LB_LTR}— {stats}")
+    lvl = html.escape(label if label is not None else _lb_level_label(uid))
+    return (f"<blockquote><b>{LB_LTR}{mark}{rank} {html.escape(str(name))} {LB_NAME_SEP} {lvl}</b></blockquote>"
+            f"{LB_LTR}— {stats}{tail}")
 
 def _year_leaderboard(year_class: str, limit: int = 100) -> list[dict]:
     """Top users in one Year/Class cohort (SETTINGS' year_class — see the
@@ -2259,14 +2265,22 @@ async def _backup_alert(bot, key: str, reason) -> None:
     if now - _BACKUP_ALERT_LAST.get(key, -1e9) < 6 * 3600:
         return
     _BACKUP_ALERT_LAST[key] = now
+    _buttons = []
+    if _backup_retry_fn(key) is not None:
+        _buttons.append(InlineKeyboardButton("🔁 Retry it", callback_data=f"{BKALERT_CB}:retry:{key}"))
+    if key in _BACKUP_FAILED_PAYLOAD:
+        _buttons.append(InlineKeyboardButton("📎 Send it here", callback_data=f"{BKALERT_CB}:here:{key}"))
+    _tried = (f"\nTried {BACKUP_UPLOAD_RETRIES + 1} times (longer timeouts) before alerting.\n"
+              if key in _BACKUP_FAILED_PAYLOAD else "")
     try:
         await bot.send_message(
             chat_id=ADMIN_ID,
             text=(f"⚠️ <b>Channel backup problem: {html.escape(key)}</b>\n"
-                  f"<code>{html.escape(str(reason))[:600]}</code>\n\n"
+                  f"<code>{html.escape(str(reason))[:600]}</code>\n{_tried}\n"
                   "Local files are still being saved, but the pinned channel backup is NOT updating. "
                   "Do not restart the bot until this is fixed — a restart restores the (old) pinned backup over local data."),
             parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([_buttons]) if _buttons else None,
         )
     except Exception as e:
         print(f"BACKUP ALERT NOTIFY ERROR ({key}): {e}")
@@ -3798,7 +3812,8 @@ def _daily_quiz_subject_pool(year: str) -> dict:
     scope = get_daily_quiz_scope(year)
     scoped_module = scope["module"] if scope else DAILY_QUIZ_ACTIVE_MODULE.get(year)
     lecture_uids = frozenset(scope.get("lectures") or ()) if scope else frozenset()
-    scope_key = (scoped_module, tuple(sorted(lecture_uids)))
+    extra_uids = frozenset(_daily_scope_extra(scope))   # lectures of OTHER modules that join the pool
+    scope_key = (scoped_module, tuple(sorted(lecture_uids)), tuple(sorted(extra_uids)))
 
     now = time.monotonic()
     cache = _DAILY_QUIZ_POOL_CACHE.setdefault(year, {"pool": None, "built_at": 0.0, "scope_key": None})
@@ -3829,6 +3844,21 @@ def _daily_quiz_subject_pool(year: str) -> dict:
         # every picked lecture was deleted / isn't ready any more — fall back to
         # the whole module instead of leaving the day's quiz empty
         pool = _collect(frozenset())
+
+    if extra_uids and scoped_module and year in configured_years():
+        # + the extra lectures picked from OTHER modules (each keeps its own (module, subject) key)
+        closed_ids = {v["message_id"] for v in QUIZ_POLL_STATUS[year].values() if v["closed"]}
+        for module in ready_modules(year):
+            if module == scoped_module:
+                continue
+            for subject in ready_subjects(year, module):
+                mids = []
+                for lecture_key in ready_lecture_keys(year, module, subject):
+                    entry = QUIZ_INDEX[year][lecture_key]
+                    if entry.get("uid") in extra_uids:
+                        mids.extend(mid for mid in entry["ids"] if mid in closed_ids)
+                if mids:
+                    pool.setdefault((module, subject), []).extend(mids)
 
     cache["pool"] = pool
     cache["built_at"] = now
@@ -4544,10 +4574,12 @@ async def _advance_daily_quiz_session(context: ContextTypes.DEFAULT_TYPE, user_i
         duration  = session.get("duration_seconds", 0.0)
         # A run started before the 2pm roll but finished after it belongs to a
         # board that's already been finalized — don't drop it onto the new one.
+        _lb_anim_ok = False
         if session.get("day") in (None, _daily_quiz_day()):
             _record_daily_leaderboard_finish(user_id, year, correct, session["answered"], duration,
                                              results=session.get("results"))
             await persist_daily_leaderboard(context)
+            _lb_anim_ok = True
 
         # The run genuinely finished — only NOW does today's Daily Quiz count as
         # done (start_daily_quiz no longer marks it). Keyed to the day the run
@@ -4604,9 +4636,166 @@ async def _advance_daily_quiz_session(context: ContextTypes.DEFAULT_TYPE, user_i
                     InlineKeyboardButton("🏠 Back to Home", callback_data="back_home"),
                 ]]),
             )
+            if _lb_anim_ok:
+                _spawn_lb_animation(context, user_id, _lb_payload_daily(user_id, year))
         except Exception:
             pass
         DAILY_QUIZ_SESSIONS.pop(user_id, None)
+
+# ═══════════════════════════════════════════════════════════════
+# 🏆 LEADERBOARD ENTRY ANIMATION — after a quiz that puts you on (or moves you up) a board, ONE message is sent
+# and edited frame by frame: your name enters at the bottom of a small window of the board and climbs, swapping
+# places with whoever it passes (they slide down a rank), until it lands on your real rank.
+# Purely cosmetic: it runs in the background, every error is swallowed, and the results message is already sent.
+# ═══════════════════════════════════════════════════════════════
+LB_ANIM_WINDOW = 7          # rows of the board shown at once
+LB_ANIM_FRAME_SECONDS = 0.9   # Telegram allows ~1 edit/second per chat — keep the pace smooth, never faster
+LB_ANIM_MAX_CLIMB = 4       # at most this many places are climbed on screen; the rest are skipped
+
+def _lb_anim_frame(title: str, arr: list, you_idx: int, w0: int, w1: int, n: int, status: str, swapped: bool) -> str:
+    """arr = [(name, uid, stats, label_or_None), ...] for the whole board in the order of THIS frame.
+    Rows are drawn with the shared _lb_row (bold quote, ▰, Lv) so the animation matches the real boards."""
+    lines = [f"🏆 <b>{html.escape(title)}</b>", ""]
+    if w0 > 0:
+        lines.append("⋮")
+    for i in range(w0, w1):
+        name, uid, stat, lab = arr[i]
+        if i == you_idx:
+            lines.append(_lb_row(i, str(name)[:20], uid, f"<b>{html.escape(str(stat))}</b> ✨", label=lab, mark="▶️ "))
+        else:
+            lines.append(_lb_row(i, str(name)[:20], uid, html.escape(str(stat)), label=lab,
+                                 tail=" ⬇️" if (swapped and i == you_idx + 1) else ""))
+    if w1 < n:
+        lines.append("⋮")
+    lines += ["", status]
+    return "\n".join(lines)
+
+async def _lb_entry_animation(context, chat_id: int, title: str, rows: list, pos: int, footer: str = "") -> None:
+    """rows = [(name, uid, stats, level_label_or_None), ...] for the WHOLE board in rank order INCLUDING the
+    user; pos = their 1-based rank."""
+    try:
+        n, t = len(rows), pos - 1
+        if n < 1 or not (0 <= t < n):
+            return
+        you = rows[t]
+        others = rows[:t] + rows[t + 1:]
+        w0 = max(0, min(t - 2, n - LB_ANIM_WINDOW))
+        w1 = min(n, w0 + LB_ANIM_WINDOW)
+        start = min(n - 1, t + LB_ANIM_MAX_CLIMB, w1 - 1)
+
+        def arr_at(j: int) -> list:
+            return others[:j] + [you] + others[j:]
+
+        msg = await context.bot.send_message(
+            chat_id=chat_id, parse_mode=ParseMode.HTML,
+            text=_lb_anim_frame(title, arr_at(start), start, w0, w1, n, "⏳ <i>اسمك بيدخل الليدربورد…</i>", False))
+        last_ok = True
+        for j in range(start - 1, t - 1, -1):
+            await asyncio.sleep(LB_ANIM_FRAME_SECONDS)
+            try:
+                await msg.edit_text(
+                    _lb_anim_frame(title, arr_at(j), j, w0, w1, n, "⬆️ <i>بتطلع…</i>", True), parse_mode=ParseMode.HTML)
+            except RetryAfter as e:
+                await asyncio.sleep(min(float(getattr(e, "retry_after", 2) or 2) + 0.5, 10))
+            except Exception:
+                last_ok = False
+                break
+        await asyncio.sleep(LB_ANIM_FRAME_SECONDS)
+        final = _lb_anim_frame(
+            title, arr_at(t), t, w0, w1, n,
+            f"🎉 <b>ترتيبك: #{pos}</b> من {n}" + (f"\n{footer}" if footer else ""), start != t)
+        try:
+            await msg.edit_text(final, parse_mode=ParseMode.HTML)
+        except RetryAfter as e:
+            await asyncio.sleep(min(float(getattr(e, "retry_after", 2) or 2) + 0.5, 10))
+            try:
+                await msg.edit_text(final, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"LB ANIMATION ({chat_id}) skipped: {type(e).__name__}: {e}")
+
+def _spawn_lb_animation(context, chat_id: int, payload: dict | None) -> None:
+    """Starts the animation in the background (never blocks or breaks the quiz-finish flow)."""
+    if payload:
+        try:
+            context.application.create_task(_lb_entry_animation(context, chat_id, **payload))
+        except Exception as e:
+            print(f"LB ANIMATION couldn't start: {e}")
+
+def _lb_payload_daily(user_id: int, year: str) -> dict | None:
+    ranked = _rank_daily_leaderboard(year, limit=None)
+    pos = next((i for i, r in enumerate(ranked, 1) if r.get("user_id") == user_id), None)
+    if not pos:
+        return None
+    return {"title": f"Daily Leaderboard — {year_label(year)}", "pos": pos,
+            "rows": [(r.get("name") or "?", r.get("user_id"),
+                      f"{r.get('correct', 0)}/{r.get('total', 0)} · ⏱️ {_format_duration(r.get('duration') or 0)}", None)
+                     for r in ranked]}
+
+def _lecture_board_pos(user_id: int, lr_key: str) -> int | None:
+    board = _lecture_leaderboard(lr_key, limit=None)
+    return next((i for i, r in enumerate(board, 1) if r["user_id"] == user_id), None)
+
+def _lb_payload_lecture(user_id: int, lr_key: str, lecture_name: str, prev_pos: int | None) -> dict | None:
+    """Only when this run put the user on the board or moved them UP it (a run that changes nothing stays quiet)."""
+    board = _lecture_leaderboard(lr_key, limit=None)
+    pos = next((i for i, r in enumerate(board, 1) if r["user_id"] == user_id), None)
+    if not pos or (prev_pos is not None and pos >= prev_pos):
+        return None
+    return {"title": lecture_name, "pos": pos,
+            "rows": [(r.get("nickname") or "?", r.get("user_id"),
+                      f"{r['best_correct']}/{r['best_total']} ({r['best_pct']}%)", None) for r in board]}
+
+def _event_board_pos(ev: dict, user_id: int) -> int | None:
+    ranked = _event_rank(ev, limit=None)
+    return next((i for i, r in enumerate(ranked, 1) if r["user_id"] == user_id), None)
+
+def _lb_payload_event(user_id: int, ev: dict, prev_pos: int | None) -> dict | None:
+    ranked = _event_rank(ev, limit=None)
+    pos = next((i for i, r in enumerate(ranked, 1) if r["user_id"] == user_id), None)
+    if not pos or (prev_pos is not None and pos >= prev_pos):
+        return None
+    return {"title": str(ev.get("name") or "Event"), "pos": pos,
+            "rows": [(r.get("name") or "?", r.get("user_id"),
+                      f"{r.get('correct', 0)}/{r.get('total', 0)} · ⏱️ {_format_duration(r.get('duration') or 0)}", None)
+                     for r in ranked]}
+
+# ── /previewboard — Creator: play the entry animation on a made-up board (nothing is read or saved) ──
+_PREVIEW_NAMES = ["Dr X", "Svetlana Anastasia", "Max", "Noo", "Noso", "Layla", "Omar", "Mariam", "Zeyad", "Hana",
+                  "Karim", "Salma", "Youssef", "Nour", "Adam", "Farah", "Tarek", "Dina", "Ali", "Rana"]
+
+async def previewboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/previewboard [rank] — plays the leaderboard entry animation on a fake 20-person board with YOU entering
+    at `rank` (default 9). Same code path as the real thing, so what you see is what students get."""
+    if not is_creator(update):
+        await update.message.reply_text(MSG_ADMIN_ONLY)
+        return
+    uid = update.effective_user.id
+    n = len(_PREVIEW_NAMES)
+    arg = (context.args[0] if context.args else "").strip()
+    pos = max(1, min(n, int(arg))) if arg.isdigit() else 9
+    my_name = get_nickname(uid) or "You"
+    my_label = _lb_level_label(uid)
+    levels = [42, 47, 3, 14, 19, 30, 22, 11, 35, 8, 17, 26, 5, 29, 12, 20, 9, 33, 6, 15]
+    rows = []
+    for i in range(n):
+        correct = max(0, 20 - i // 3)
+        secs = 95 + (i * 37) % 300
+        stats = f"{correct}/20 · ⏱️ {_format_duration(float(secs))}"
+        if i == pos - 1:
+            rows.append((my_name, uid, stats, my_label))
+        else:
+            lvl = levels[i % len(levels)]
+            rows.append((_PREVIEW_NAMES[i], None, stats, f"Lv {lvl} - {_level_title(lvl)}"))
+    await update.message.reply_text(
+        f"🎬 <b>Preview</b> — اسمك بيدخل ليدربورد تجريبي وبياخد المركز <b>#{pos}</b> من {n}.\n"
+        "<i>(بيانات وهمية — مفيش حاجة بتتحفظ. جرب /previewboard 1 أو /previewboard 20)</i>",
+        parse_mode=ParseMode.HTML)
+    await _lb_entry_animation(context, update.effective_chat.id, "Preview — Daily Leaderboard", rows, pos,
+                              footer="<i>(preview)</i>")
 
 def _daily_rank_line(user_id: int, year: str) -> str:
     """'🏅 your rank on today's board' for the results message, or '' if the
@@ -4649,15 +4838,28 @@ def get_daily_quiz_scope(year: str | None) -> dict | None:
     scope = SETTINGS.get(f"{DQ_SCOPE_KEY_PREFIX}{year}")
     return scope if isinstance(scope, dict) and scope.get("module") else None
 
-async def set_daily_quiz_scope(year: str, module: str | None, lectures: list | None = None) -> None:
+_KEEP_EXTRA = object()   # set_daily_quiz_scope(extra=...) default: leave the scope's extra lectures as they are
+
+def _daily_scope_extra(scope: dict | None) -> list:
+    """Permanent lecture uids a scope pulls in from modules OTHER than its main one."""
+    return list((scope or {}).get("extra") or [])
+
+async def set_daily_quiz_scope(year: str, module: str | None, lectures: list | None = None,
+                               extra=_KEEP_EXTRA) -> None:
     """Sets (module given) or clears (module None) ONE year's scope. `lectures`
     is a list of permanent lecture uids (see _lecture_uid) to draw from inside
-    that module, or None/[] for every lecture of the module. Saved in SETTINGS,
+    that module, or None/[] for every lecture of the module. `extra` is a list of lecture uids
+    from OTHER modules that join the pool too (e.g. a few Research lectures next to the main
+    Genitourinary module); left alone when not passed, [] / None clears them. Saved in SETTINGS,
     so it rides the normal settings backup/restore."""
     _migrate_legacy_daily_scope()
     key = f"{DQ_SCOPE_KEY_PREFIX}{year}"
     if module:
-        SETTINGS[key] = {"year": year, "module": module, "lectures": list(lectures) if lectures else None}
+        if extra is _KEEP_EXTRA:
+            prev = SETTINGS.get(key)
+            extra = _daily_scope_extra(prev) if isinstance(prev, dict) else []
+        SETTINGS[key] = {"year": year, "module": module, "lectures": list(lectures) if lectures else None,
+                         "extra": list(extra) if extra else None}
     else:
         SETTINGS.pop(key, None)
     await save_settings()
@@ -5043,6 +5245,19 @@ def _daily_content_blocks(year: str | None) -> list:
     blocks = _collect(uids)
     if not blocks and uids:
         blocks = _collect(frozenset())   # picked lectures are gone — whole module, like the pool does
+    extra = frozenset(_daily_scope_extra(scope)) if scope else frozenset()
+    if extra and module:
+        for mod in ready_modules(year):   # + extra lectures from other modules
+            if mod == module:
+                continue
+            for subject in ready_subjects(year, mod):
+                lecs = []
+                for key in ready_lecture_keys(year, mod, subject):
+                    v = QUIZ_INDEX[year][key]
+                    if v.get("uid") in extra:
+                        lecs.append((key, f"Lecture {v.get('lecture_number') or (len(lecs) + 1)}: {v.get('name') or key}"))
+                if lecs:
+                    blocks.append((mod, subject, lecs))
     return blocks
 
 def _daily_push_text(uid: int, blocks_cache: dict | None = None) -> str:
@@ -7030,7 +7245,19 @@ async def _handle_question_timeout(context: ContextTypes.DEFAULT_TYPE, kind: str
     # absent user doesn't just get auto-skipped through their whole quiz
     # unattended.
     session["paused"] = True
+    session["paused_reason"] = "timeout"   # the timed poll is closed — Resume has to move on to the next question
     await _send_stopped_quizzing_prompt(context, kind, user_id)
+
+RESUME_IDLE_TEXT = "أيوا كدا شغل نفسك يابا 🥸"
+RESUME_IDLE_TEXT_SECONDS = 4
+
+async def _delete_message_after(bot, chat_id: int, message_id: int, seconds: float) -> None:
+    """Deletes a message after a short delay. Never raises (already deleted / too old / blocked are fine)."""
+    try:
+        await asyncio.sleep(seconds)
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
 
 async def _send_stopped_quizzing_prompt(context: ContextTypes.DEFAULT_TYPE, kind: str, user_id: int) -> None:
     """The 'do you wish to abandon the session?' message with Resume / Abandon buttons
@@ -7063,6 +7290,7 @@ async def _handle_question_idle(context: ContextTypes.DEFAULT_TYPE, kind: str, u
     if session.get("mode") == "batch" or session.get("paused") or session.get("manual_pause"):
         return
     session["paused"] = True
+    session["paused_reason"] = "idle"   # the question's poll is still open — Resume must NOT touch it
     await _send_stopped_quizzing_prompt(context, kind, user_id)
 
 # ═══════════════════════════════════════════════════════════════
@@ -8223,6 +8451,13 @@ async def handle_message_reaction(update: Update, context: ContextTypes.DEFAULT_
     if chat_id != user_id:
         return
 
+    # 🧑‍💻 on a quiz poll an editor sent to the bot → look it up and open it for editing.
+    _eqr_new = {_eq_norm_emoji(getattr(r, "emoji", None)) for r in (reaction.new_reaction or ())}
+    _eqr_old = {_eq_norm_emoji(getattr(r, "emoji", None)) for r in (reaction.old_reaction or ())}
+    if (_eqr_new & _EQ_REACT_SET) and not (_eqr_old & _EQ_REACT_SET):
+        if await _eq_react_open(context, user_id, reaction.message_id):
+            return
+
     # A reaction on a broadcast message: count it for /broadcast_stats (nothing else applies to those messages).
     _bcast_id = _BCAST_MSG_INDEX.get((user_id, reaction.message_id))
     if _bcast_id is not None:
@@ -9275,6 +9510,7 @@ async def _finish_lecture_session(context: ContextTypes.DEFAULT_TYPE, user_id: i
         # Retakes are practice, not a new attempt at the lecture proper —
         # they never touch the leaderboard or best-score file, and don't
         # count toward lectures_completed or its Extras either.
+        session["lb_prev_pos"] = _lecture_board_pos(user_id, _lr_key(year, session["lecture_key"]))   # for the 🏆 entry animation
         await _record_lecture_result(
             user_id, _lr_key(year, session["lecture_key"]), correct, session["answered"],
             wrong_mids=session.get("wrong_mids", []), upto=session.get("served_upto"),
@@ -9339,6 +9575,9 @@ async def _finish_lecture_session(context: ContextTypes.DEFAULT_TYPE, user_id: i
         await context.bot.send_message(
             chat_id=user_id, text=summary, parse_mode=ParseMode.HTML, reply_markup=result_keyboard,
         )
+        if not is_retake:
+            _spawn_lb_animation(context, user_id, _lb_payload_lecture(
+                user_id, _lr_key(year, session["lecture_key"]), lecture_name, session.get("lb_prev_pos")))
     except Exception:
         pass
     LECTURE_SESSIONS.pop(user_id, None)
@@ -9724,16 +9963,87 @@ def _lecture_broadcast_markup(admin_id: int, al_state: dict):
     """The 📢 button under a just-closed lecture's summary, or None if this admin can't broadcast
     to that year. The year audience is the users whose locked year_class is the lecture's year."""
     info = al_state.get("lec_bc")
-    if not info or info["year"] not in _lecture_bc_years(admin_id):
+    if not info:
+        return None
+    can_bc = info["year"] in _lecture_bc_years(admin_id)
+    can_daily = bool(info.get("lec_uid")) and _can_edit_year_uid(admin_id, info["year"])
+    if not (can_bc or can_daily):
         return None
     global _lecture_broadcast_seq
     _lecture_broadcast_seq += 1
     token = _lecture_broadcast_seq
-    LECTURE_BROADCASTS[token] = {"admin": admin_id, "year": info["year"], "text": info["text"]}
+    LECTURE_BROADCASTS[token] = {"admin": admin_id, "year": info["year"], "text": info["text"],
+                                 "lec_uid": info.get("lec_uid")}
     for old in sorted(LECTURE_BROADCASTS)[:-50]:   # keep the last 50
         LECTURE_BROADCASTS.pop(old, None)
-    return InlineKeyboardMarkup([[InlineKeyboardButton(
-        f"📢 Broadcast لمستخدمين {year_label(info['year'])}", callback_data=f"lbcask:{token}")]])
+    rows = []
+    if can_bc:
+        rows.append([InlineKeyboardButton(
+            f"📢 Broadcast لمستخدمين {year_label(info['year'])}", callback_data=f"lbcask:{token}")])
+    if can_daily:
+        rows.append([InlineKeyboardButton("➕ Add to Daily Quiz", callback_data=f"lbcdaily:{token}")])
+    return InlineKeyboardMarkup(rows)
+
+async def _lecture_daily_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, query) -> None:
+    """lbcdaily:<t> — put this just-closed lecture into its year's Daily Quiz pool.
+    The pool is the year's Daily Quiz module (or the /daily_module scope). When that scope lists specific
+    lectures, a new lecture isn't in it until it's added — that is what this button does (the lecture uid is
+    appended to the scope). When the pool is the whole module the lecture is already included. A lecture of
+    a DIFFERENT module is never forced in: switching the module stays a /daily_module (Creator) decision.
+    Works for the superadmin, university admins and year admins (for the years they manage). It never edits
+    or removes the message the button is under, so pressing it twice is harmless (idempotent)."""
+    user_id = query.from_user.id
+    _, _, tok = query.data.partition(":")
+    item = LECTURE_BROADCASTS.get(int(tok)) if tok.isdigit() else None
+    if not item or item["admin"] != user_id or not item.get("lec_uid"):
+        await query.message.reply_text("⚠️ الزرار ده خلص (اتبعت قبل كده أو البوت اتعمله Restart).")
+        return
+    year, uid = item["year"], item["lec_uid"]
+    if not _can_edit_year_uid(user_id, year):
+        await query.message.reply_text("🚫 مش مسموحلك تعدّل الـ Daily Quiz بتاع السنة دي.")
+        return
+    key = next((k for k, e in (QUIZ_INDEX.get(year) or {}).items() if e.get("uid") == uid), None)
+    if key is None:
+        await query.message.reply_text("⚠️ المحاضرة دي مش موجودة دلوقتي (اتمسحت أو اتغيّرت).")
+        return
+    entry = QUIZ_INDEX[year][key]
+    module = entry.get("module")
+    label = f"<b>{html.escape(str(entry.get('subject') or ''))} - {html.escape(str(entry.get('name') or key))}</b>"
+    scope = get_daily_quiz_scope(year)
+    active = scope["module"] if scope else DAILY_QUIZ_ACTIVE_MODULE.get(year)
+    if active and module != active:
+        # A lecture of ANOTHER module joins the Daily Quiz as an extra lecture (the main module stays as is).
+        extra = _daily_scope_extra(scope)
+        if uid in extra:
+            await query.message.reply_text(f"✅ {label} متضافة للـ Daily Quiz من قبل كده (كمحاضرة إضافية).",
+                                           parse_mode=ParseMode.HTML)
+            return
+        await set_daily_quiz_scope(year, active, (scope or {}).get("lectures"), extra=extra + [uid])
+        await backup_settings_to_channel(context)
+        await query.message.reply_text(
+            f"➕ اتضافت {label} للـ Daily Quiz بتاع {year_label(year)} كمحاضرة إضافية "
+            f"(من موديول <b>{html.escape(str(module))}</b>، والموديول الأساسي لسه <b>{html.escape(str(active))}</b>).\n"
+            "<i>بتتحسب في أي Daily Quiz جديد بيتبني من دلوقتي.</i>",
+            parse_mode=ParseMode.HTML)
+        await admin_log(context, "➕ Lecture added to Daily Quiz (extra)",
+                        f"{year_label(year)} — {html.escape(str(module))}: {html.escape(str(key))}", user_id)
+        return
+    lectures = list(scope.get("lectures") or []) if scope else []
+    if not lectures:
+        await query.message.reply_text(
+            f"✅ {label} داخلة في الـ Daily Quiz بالفعل — الـ Daily Quiz بتاع {year_label(year)} بيسحب من الموديول كله.",
+            parse_mode=ParseMode.HTML)
+        return
+    if uid in lectures:
+        await query.message.reply_text(f"✅ {label} متضافة للـ Daily Quiz من قبل كده.", parse_mode=ParseMode.HTML)
+        return
+    await set_daily_quiz_scope(year, scope["module"], lectures + [uid])
+    await query.message.reply_text(
+        f"➕ اتضافت {label} للـ Daily Quiz بتاع {year_label(year)}.\n"
+        "<i>بتتحسب في أي Daily Quiz جديد بيتبني من دلوقتي (اللي اتبنى قبل كده النهاردة مش بيتغير).</i>",
+        parse_mode=ParseMode.HTML)
+    await admin_log(context, "➕ Lecture added to Daily Quiz",
+                    f"{year_label(year)} — {html.escape(str(module))}: {html.escape(str(key))}", user_id)
 
 async def _lecture_broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, query) -> None:
     """lbcask:<t> -> preview + confirm; lbcgo:<t> -> send; lbcno:<t> -> dismiss."""
@@ -9808,6 +10118,7 @@ async def _close_add_lecture(context: ContextTypes.DEFAULT_TYPE, real_uid: int, 
         _link = None
     al_state["lec_bc"] = {
         "year": year,
+        "lec_uid": _lec_uid,   # the permanent lecture uid — for the ➕ Add to Daily Quiz button
         "text": f"تم رفع المحاضره الجديده:\n{html.escape(str(_ent.get('subject') or ''))} - "
                 f"{html.escape(str(_ent.get('name') or current))} 🔥🔥"
                 + (f"\n\n🔗 <b>لينك سريع للمحاضرة:</b>\n{_link}" if _link else ""),
@@ -9877,6 +10188,11 @@ def _add_lecture_status_markup():
         InlineKeyboardButton("❌ Cancel Lecture", callback_data="alcancel"),
     ]])
 
+def _is_zikr_poll(poll) -> bool:
+    """The bot's own 'لا تنسى ذكر الله ❤️❤️' reminder poll (see _maybe_send_zikr_poll) — it turns up in
+    forwarded batches of a lecture. It is not a question, so quiz authoring skips it without a word."""
+    return poll.type != "quiz" and "لا تنسى ذكر الله" in str(poll.question or "")
+
 async def _capture_add_lecture_poll(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, al_state: dict):
     """Captures one forwarded (sender-hidden) quiz poll into QUIZ_INDEX/
     QUIZ_POLL_STATUS during a /add_lecture DM session. correct_option_id
@@ -9902,6 +10218,9 @@ async def _capture_add_lecture_poll(update: Update, context: ContextTypes.DEFAUL
         ADD_LECTURE_STATE.pop(user_id, None)
         await msg.reply_text("⚠️ المحاضرة دي مقفولة أو اتشالت من حتة تانية — ابدأ من /add_lecture تاني.")
         return
+
+    if _is_zikr_poll(poll):
+        return   # the Zikr reminder poll — not a question, skipped silently (no warning, no count change)
 
     if poll.type != "quiz":
         await msg.reply_text("⚠️ ده مش Quiz — لازم الـ poll يكون نوعه Quiz عشان يكون فيه إجابة صح.")
@@ -10023,6 +10342,11 @@ async def handle_poll(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_id = update.effective_chat.id
+
+    # Remember editors' polls (any flow) so a 🧑‍💻 reaction on one can open it in /edit_quiz — see _eq_react_open.
+    if (update.effective_chat.type == "private"
+            and (user_id in SUPERADMIN_IDS or user_id in SECONDARY_ADMIN_IDS)):
+        _eq_remember_poll(user_id, update.message.message_id, update.message.poll)
 
     # ── /edit_daily ➕ is waiting on quiz polls from this admin ──────
     dq_au = DAILY_AUTHORING.get(user_id)
@@ -10928,6 +11252,9 @@ def _daily_scope_summary(year: str) -> str:
     if scope:
         n = len(scope.get("lectures") or [])
         tail = f" · {n} محاضرة محددة" if n else " · كل محاضرات الموديول"
+        x = len(_daily_scope_extra(scope))
+        if x:
+            tail += f" · ➕ {x} محاضرة من موديولات تانية"
         return f"{html.escape(scope['module'])}{tail}"
     default = DAILY_QUIZ_ACTIVE_MODULE.get(year)
     return f"{html.escape(default)} (الافتراضي)" if default else "كل المنهج (الافتراضي)"
@@ -10982,12 +11309,17 @@ def _dq_pick_view(uid: int):
         rows.append(nav)
     all_picked = bool(items) and len(sel) == len(items)
     rows.append([InlineKeyboardButton("🧹 مسح الكل" if all_picked else "☑️ اختار الكل", callback_data=f"dqla:{year}")])
+    extra_mode = st.get("mode") == "extra"
     rows.append([InlineKeyboardButton(f"💾 حفظ ({len(sel)})", callback_data=f"dqsave:{year}")])
     rows.append([InlineKeyboardButton("📚 كل محاضرات الموديول", callback_data=f"dqmall:{year}")])
-    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"dqy:{year}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"dqx:{year}" if extra_mode else f"dqy:{year}")])
     text = (
-        f"🎯 <b>{year_label(year)} — {html.escape(module_label(module))}</b>\n"
-        f"اختار المحاضرات اللي الـ Daily Quiz هيسحب منها بس ({len(sel)}/{len(items)})."
+        (f"➕ <b>{year_label(year)} — {html.escape(module_label(module))}</b> (إضافي)\n"
+         f"اختار المحاضرات اللي هتتضاف للـ Daily Quiz جنب الموديول الأساسي ({len(sel)}/{len(items)}). "
+         "حفظ بدون اختيار = شيل إضافات الموديول ده."
+         if extra_mode else
+         f"🎯 <b>{year_label(year)} — {html.escape(module_label(module))}</b>\n"
+         f"اختار المحاضرات اللي الـ Daily Quiz هيسحب منها بس ({len(sel)}/{len(items)}).")
         + (f"\nصفحة {page + 1}/{pages}" if pages > 1 else "")
         + ("\n\n📭 مفيش محاضرات جاهزة في الموديول ده." if not items else "")
     )
@@ -11767,6 +12099,8 @@ async def _event_capture_poll(update: Update, context: ContextTypes.DEFAULT_TYPE
         EVENT_AUTHORING.pop(uid, None)
         await msg.reply_text("⚠️ الـ Event ده اتقفل أو اتشال — ابدأ من /event_start تاني.")
         return
+    if _is_zikr_poll(poll):
+        return   # the Zikr reminder poll — skipped silently, same as in /add_lecture
     if poll.type != "quiz":
         await msg.reply_text("⚠️ ده مش Quiz — لازم الـ poll يكون نوعه Quiz عشان يكون فيه إجابة صح.")
         return
@@ -12355,7 +12689,9 @@ async def _event_finish(context, user_id: int, s: dict, ev: dict) -> None:
     EVENT_SESSIONS.pop(user_id, None)
     custom = bool(s.get("custom"))
     practice = bool(s.get("practice"))   # a retry / mistakes run: never ranked, never locked
+    _ev_prev_pos = None
     if not custom and not practice:
+        _ev_prev_pos = _event_board_pos(ev, user_id)   # for the 🏆 entry animation
         _event_save_result(ev, user_id, s)
     elif custom and not s.get("retake"):
         await _custom_quiz_save(context, user_id, s)
@@ -12395,6 +12731,8 @@ async def _event_finish(context, user_id: int, s: dict, ev: dict) -> None:
             text=_event_stats_text(ev["name"], s["correct"], s["answered"], s["total"], s.get("duration", 0.0)) + rank_line,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
+        if not custom and not practice:
+            _spawn_lb_animation(context, user_id, _lb_payload_event(user_id, ev, _ev_prev_pos))
     except Exception:
         pass
     if s.get("grading") == "end":
@@ -16354,6 +16692,237 @@ def _eq_options_text(status: dict | None) -> str:
         lines.append(f"{letter}) {mark}{html.escape(strip_leading_letter_prefix(str(o)))}")
     return "\n".join(lines)
 
+def _eq_has_attachment(entry: dict, mid: int) -> bool:
+    """True when question `mid` of this lecture entry has its own case study and/or image."""
+    return (any(c.get("mid") == mid for c in (entry.get("poll_case_studies") or []))
+            or any(i.get("mid") == mid for i in (entry.get("poll_images") or [])))
+
+def _eq_extend_attachments(entry: dict, ids: list, mid: int, target_no: int) -> dict:
+    """↪️ Extend: copies question `mid`'s case study and/or image onto every question AFTER it up to and
+    including question number `target_no` (1-based position in the lecture), replacing whatever case /
+    image those questions already had of the same kind. The source and every copy are tagged with the same
+    "group" (the same mechanism /add_lecture uses for a case that spans several polls), so a student going
+    through the lecture sees the case ONCE, before the first question of the run — not repeated per poll.
+    Returns {"targets": [mids], "case": n_copied, "image": n_copied}. No awaits: the caller saves."""
+    q_pos = ids.index(mid)
+    targets = list(ids[q_pos + 1:target_no])
+    done = {"targets": targets, "case": 0, "image": 0}
+    for key, kind in (("poll_case_studies", "case"), ("poll_images", "image")):
+        items = entry.get(key) or []
+        src = next((i for i in items if i.get("mid") == mid), None)
+        if not src:
+            continue
+        group = src.get("group") or mid
+        src["group"] = group
+        tset = set(targets)
+        items = [i for i in items if i.get("mid") not in tset]
+        items.extend({**src, "mid": m, "group": group} for m in targets)
+        entry[key] = items
+        done[kind] = len(targets)
+    return done
+
+def _eq_question_view(year: str, mod_idx: int, subj_idx: int, lec_idx: int, mid: int):
+    """The /edit_quiz question screen (text + buttons). Returns (error_or_None, text, markup, entry).
+    Shared by the eqq: button, the 🧑‍💻 reaction and anything else that opens a question."""
+    err, entry, lecture_key, ids = _eq_resolve_lecture(year, mod_idx, subj_idx, lec_idx)
+    if err:
+        return err, None, None, None
+    if mid not in ids:
+        return "⚠️ السؤال ده مش موجود دلوقتي — يمكن اتعدل من حتة تانية.", None, None, None
+    q_pos = ids.index(mid)   # display-only (e.g. "3/12") — never used to look anything up
+    status = next((v for v in QUIZ_POLL_STATUS[year].values() if v["message_id"] == mid), None)
+    preview = html.escape(status["question"]) if status and status.get("question") else "؟؟؟"
+    opts_text = _eq_options_text(status)
+    att_line = _eq_attachment_line(entry, mid)
+    idx = f"{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}"
+    buttons = [
+        [InlineKeyboardButton("✏️ Edit this poll", callback_data=f"eqedit:{idx}")],
+        [InlineKeyboardButton("📎 Add case / image", callback_data=f"eqatt:{idx}")],
+    ] + ([[InlineKeyboardButton("↪️ Extend case / image", callback_data=f"eqext:{idx}")]]
+         if _eq_has_attachment(entry, mid) else []) + [
+        [InlineKeyboardButton("🗑 Delete this poll", callback_data=f"eqdel:{idx}")],
+        [InlineKeyboardButton("➕ Insert new poll after", callback_data=f"eqins:{idx}")],
+        [InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
+    ]
+    text = (f"✏️ <b>{html.escape(str(entry['name']))}</b> — سؤال {q_pos + 1}/{len(ids)}\n\n"
+            f"❓ {preview}\n\n"
+            + (f"{opts_text}\n\n" if opts_text else "")
+            + (f"{att_line}\n\n" if att_line else "")
+            + "اختار الإجراء:")
+    return None, text, InlineKeyboardMarkup(buttons), entry
+
+EQ_PREVIEW_MSGS: dict = {}   # admin uid -> [message ids] of the attachment preview currently shown (replaced on the next open)
+
+async def _eq_clear_previews(context, chat_id: int, uid: int) -> None:
+    for m in EQ_PREVIEW_MSGS.pop(uid, []):
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=m)
+        except Exception:
+            pass   # already deleted / too old — fine
+
+async def _eq_send_attachment_previews(context, chat_id: int, uid: int, entry: dict, mid: int) -> int:
+    """Sends the question's case study and image the way a student gets them (case text first, then the
+    image) so the admin SEES what is attached while editing. The ids are remembered so the next open
+    replaces them instead of piling up. Returns how many preview messages went out."""
+    sent = []
+    case = next((c for c in (entry.get("poll_case_studies") or []) if c.get("mid") == mid), None)
+    image = next((i for i in (entry.get("poll_images") or []) if i.get("mid") == mid), None)
+    if case and case.get("content"):
+        try:
+            msg = None
+            ents = _entities_from_dicts(case.get("entities"))
+            if ents:
+                try:
+                    msg = await context.bot.send_message(chat_id=chat_id, text=case["content"], entities=ents)
+                except Exception as e:
+                    print(f"EQ PREVIEW case with formatting failed (plain fallback): {e}")
+            if msg is None:
+                msg = await context.bot.send_message(chat_id=chat_id, text=html.escape(case["content"]),
+                                                     parse_mode=ParseMode.HTML)
+            sent.append(msg.message_id)
+        except Exception as e:
+            print(f"EQ PREVIEW case failed: {e}")
+    if image and image.get("file_id"):
+        try:
+            msg = await context.bot.send_photo(chat_id=chat_id, photo=image["file_id"],
+                                               has_spoiler=bool(image.get("spoiler")),
+                                               caption="🖼 معاينة الصورة المرفقة بالسؤال")
+            sent.append(msg.message_id)
+        except Exception as e:
+            print(f"EQ PREVIEW image failed: {e}")
+    if sent:
+        EQ_PREVIEW_MSGS[uid] = sent
+    return len(sent)
+
+async def _eq_present(context, chat_id: int, uid: int, entry: dict, mid: int, text: str, markup,
+                      replace_message=None) -> None:
+    """Shows an /edit_quiz question screen (`text` + `markup`). When the question has a case study / image they
+    are previewed first and the menu is sent LAST (buttons sit under the preview); otherwise the menu is
+    edited in place when replace_message is given, or sent as a new message. Used by the question screen and
+    by the search-result screen, so both preview the same way."""
+    await _eq_clear_previews(context, chat_id, uid)
+    if _eq_has_attachment(entry, mid):
+        n = await _eq_send_attachment_previews(context, chat_id, uid, entry, mid)
+        if n:
+            text += "\n\n👆 المعاينة فوق = اللي الطالب هيشوفه مع السؤال ده."
+            if replace_message is not None:
+                try:
+                    await replace_message.delete()
+                except Exception:
+                    pass
+            await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+    if replace_message is not None:
+        await replace_message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+async def _eq_open_question(context, chat_id: int, uid: int, year: str, mod_idx: int, subj_idx: int,
+                            lec_idx: int, mid: int, replace_message=None) -> None:
+    """Opens one question in /edit_quiz (see _eq_present for how the preview + menu are shown)."""
+    err, text, markup, entry = _eq_question_view(year, mod_idx, subj_idx, lec_idx, mid)
+    if err:
+        if replace_message is not None:
+            await replace_message.edit_text(err)
+        else:
+            await context.bot.send_message(chat_id, err)
+        return
+    await _eq_present(context, chat_id, uid, entry, mid, text, markup, replace_message)
+
+def _eq_locate_mid(year: str, mid: int):
+    """(mod_idx, subj_idx, lec_idx) of the lecture (as /edit_quiz lists it) that holds question `mid`, or None."""
+    for m_idx, module in enumerate(ready_modules(year)):
+        for s_idx, subject in enumerate(ready_subjects(year, module)):
+            for l_idx, lecture_key in enumerate(ready_lecture_keys(year, module, subject)):
+                if mid in QUIZ_INDEX[year][lecture_key].get("ids", []):
+                    return m_idx, s_idx, l_idx
+    return None
+
+# ── 🧑‍💻 reaction on a quiz poll the admin sent to the bot → find it in the library and open it for editing ──
+# handle_poll remembers the polls editors send (bounded); the reaction update itself carries no poll content.
+# Telegram's own reaction list has 👨‍💻 (man technologist) — 🧑‍💻 and 👩‍💻 are accepted too.
+_EQ_REACT_SET = {"👨‍💻", "🧑‍💻", "👩‍💻"}
+_EQ_POLL_MEMORY: dict = {}   # (uid, message_id) -> {"q": question, "opts": [option texts]}   (oldest dropped first)
+_EQ_POLL_MEMORY_MAX = 200
+
+def _eq_norm_emoji(e) -> str | None:
+    return e.replace("\ufe0f", "") if isinstance(e, str) else None
+
+def _eq_remember_poll(uid: int, message_id: int, poll) -> None:
+    _EQ_POLL_MEMORY[(uid, message_id)] = {
+        "q": str(poll.question or ""), "opts": [str(getattr(o, "text", o)) for o in (poll.options or [])]}
+    while len(_EQ_POLL_MEMORY) > _EQ_POLL_MEMORY_MAX:
+        _EQ_POLL_MEMORY.pop(next(iter(_EQ_POLL_MEMORY)), None)
+
+def _eq_find_by_poll(question: str, options: list, years: list) -> dict:
+    """{year: [match, ...]} for the library questions that ARE this poll: same question text (Arabic-aware
+    normalisation); several of them are narrowed by identical options. Falls back to 'contains' matches and
+    finally to the first 40 characters, in case the question was edited slightly since."""
+    nq = _normalize_for_filter(question)
+    nopts = [_normalize_for_filter(strip_leading_letter_prefix(str(o))) for o in options]
+    out = {}
+    for y in years:
+        status_by_mid = _poll_status_index(y)
+        ms = _eq_search_questions(y, None, question)
+        if not ms and len(question) > 40:
+            ms = _eq_search_questions(y, None, question[:40])
+        exact = [m for m in ms
+                 if _normalize_for_filter(str((status_by_mid.get(m["mid"]) or {}).get("question") or "")) == nq]
+        if len(exact) > 1 and nopts:
+            same = [m for m in exact
+                    if [_normalize_for_filter(strip_leading_letter_prefix(str(o)))
+                        for o in ((status_by_mid.get(m["mid"]) or {}).get("options") or [])] == nopts]
+            exact = same or exact
+        chosen = exact or ms
+        if chosen:
+            out[y] = chosen
+    return out
+
+async def _eq_react_open(context, uid: int, message_id: int) -> bool:
+    """True when the reacted message was a poll the editor sent (remembered) or a question the bot delivered to
+    them (handled, found or not); False = not ours / not an editor, so normal reaction handling carries on."""
+    if uid not in SUPERADMIN_IDS and uid not in SECONDARY_ADMIN_IDS:
+        return False
+    years = [y for y in configured_years() if _can_edit_year_uid(uid, y)]
+    if not years:
+        return False
+    mem = _EQ_POLL_MEMORY.get((uid, message_id))
+    if not mem:
+        # A question the BOT delivered to this editor (lecture / daily / retake …): its delivery meta knows the
+        # source question — open it by id when it still exists, otherwise search by its text.
+        meta = _question_message_meta(uid, message_id)
+        if not meta or not meta.get("question"):
+            return False
+        y, smid = meta.get("year"), meta.get("source_mid")
+        if y in years and isinstance(smid, int):
+            loc = _eq_locate_mid(y, smid)
+            if loc:
+                await _eq_open_question(context, uid, uid, y, loc[0], loc[1], loc[2], smid)
+                return True
+        mem = {"q": str(meta["question"]), "opts": list(meta.get("options") or [])}
+    found = _eq_find_by_poll(mem["q"], mem["opts"], years)
+    total = sum(len(v) for v in found.values())
+    if total == 0:
+        await context.bot.send_message(
+            uid, "🧑‍💻 مش لاقي السؤال ده في أي محاضرة في السنين بتاعتك.\n"
+                 "(يمكن لسه ما اتضافش، أو نصه اتغير كتير — جرب 🔎 Search من /edit_quiz.)")
+        return True
+    if total == 1:
+        y, ms = next(iter(found.items()))
+        m = ms[0]
+        await _eq_open_question(context, uid, uid, y, m["mod_idx"], m["subj_idx"], m["lec_idx"], m["mid"])
+        return True
+    year = next(iter(found))
+    state = {"token": secrets.token_hex(3), "year": year, "mod_idx": None,
+             "query": mem["q"], "matches": found[year], "page": 0}
+    EQ_SEARCH_RESULTS[uid] = state
+    text, markup = _eq_search_list_view(state, 0)
+    other = total - len(found[year])
+    if other:
+        text += f"\n\n<i>+{other} تطابق كمان في سنين تانية (دي نتايج {year_label(year)}).</i>"
+    await context.bot.send_message(uid, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    return True
+
 def _eq_att_lecture_of(year: str, mid: int):
     """(lecture_key, entry) of the lecture currently holding poll `mid`, or (None, None)."""
     for k, v in QUIZ_INDEX.get(year, {}).items():
@@ -16392,6 +16961,8 @@ def _eq_att_menu(year: str, mod_idx: int, subj_idx: int, lec_idx: int, mid: int)
         rows.append([InlineKeyboardButton("🗑 Remove case study", callback_data=f"eqattxc:{idx}")])
     if image:
         rows.append([InlineKeyboardButton("🗑 Remove image", callback_data=f"eqattxi:{idx}")])
+    if case or image:
+        rows.append([InlineKeyboardButton("↪️ Extend case / image", callback_data=f"eqext:{idx}")])
     rows.append([InlineKeyboardButton("🔙 رجوع للسؤال", callback_data=f"eqq:{idx}")])
     return None, text, InlineKeyboardMarkup(rows)
 
@@ -17032,10 +17603,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         session["paused"] = False
         session["timeout_streak"] = 0
-        await query.edit_message_text("▶️ تمام، ياللا نكمل!")
-        # The question that triggered the pause was never answered —
-        # skip it as wrong now, same as the first timeout in a row does,
-        # then carry on delivering the rest of the queue as normal.
+        _reason = session.pop("paused_reason", None)
+        if _reason == "idle" and session.get("current_poll_id"):
+            # Idle pause: the question is STILL OPEN above, just unanswered. Continue does not touch it (no
+            # wrong mark, no skip) — a one-line nudge that deletes itself after 4 seconds, and the idle
+            # timer is re-armed so a second walk-away asks again.
+            await query.edit_message_text(RESUME_IDLE_TEXT)
+            if query.message is not None:
+                context.application.create_task(_delete_message_after(
+                    context.bot, query.message.chat_id, query.message.message_id, RESUME_IDLE_TEXT_SECONDS))
+            _schedule_question_timeout(context, kind, user_id, session["current_poll_id"], None)
+            return
+        await query.edit_message_text(RESUME_IDLE_TEXT)
+        if query.message is not None:
+            context.application.create_task(_delete_message_after(
+                context.bot, query.message.chat_id, query.message.message_id, RESUME_IDLE_TEXT_SECONDS))
+        # Timed-out pause: that question's poll already closed unanswered, so (as before) it is skipped
+        # as wrong and the rest of the queue carries on.
         await _advance_session_for_kind(context, kind, user_id, session, is_correct=False)
         return
 
@@ -17054,6 +17638,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── 📢 new-lecture broadcast button under /add_lecture's close message ──
     if query.data.split(":", 1)[0] in ("lbcask", "lbcgo", "lbcno"):
         await _lecture_broadcast_callback(update, context, query)
+        return
+    if query.data.split(":", 1)[0] == "lbcdaily":
+        await _lecture_daily_callback(update, context, query)
         return
 
     # ── a recipient tapping a broadcast's custom button (anyone) ──
@@ -18202,6 +18789,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(parts) >= 2 and parts[1] in YEARS and not can_edit_year(update, parts[1]):
             await query.edit_message_text(_wrong_year_msg(update))
             return
+        if parts[0] in ("eqlecture", "eqsrchpage", "eqsrchdel", "eqsubject", "eqmodule", "eqyr"):
+            await _eq_clear_previews(context, query.message.chat_id, user_id)   # leaving a question: drop its attachment preview
 
     # Every /add_lecture picker callback lives in the "al" namespace —
     # alyr_root/alyr:/almod:/alsubj: — same one-prefix-covers-it-all gate
@@ -18314,10 +18903,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "alend":
         al_state = ADD_LECTURE_STATE.get(user_id)
         if not al_state:
-            await query.edit_message_text("⚠️ مفيش محاضرة مفتوحة دلوقتي.")
+            # Already closed (a double tap, or an old button): answer with a quiet toast. NEVER edit the message —
+            # that would overwrite the close summary (and its 📢 / ➕ buttons) with a warning.
+            await query.answer("✅ المحاضرة اتقفلت بالفعل.")
             return
-        await _settle_and_drain_add_lecture_intake(user_id, al_state)   # finish any batch still queued
-        summary, err = await _close_add_lecture(context, user_id, al_state)
+        if al_state.get("closing"):
+            await query.answer("⏳ بيتقفل…")   # a second tap while the first is still closing it
+            return
+        al_state["closing"] = True
+        try:
+            await _settle_and_drain_add_lecture_intake(user_id, al_state)   # finish any batch still queued
+            summary, err = await _close_add_lecture(context, user_id, al_state)
+        except Exception:
+            al_state.pop("closing", None)
+            raise
+        if err:
+            al_state.pop("closing", None)   # couldn't close (e.g. no questions yet) — the button works again
         await query.edit_message_text(
             err or summary, parse_mode=ParseMode.HTML,
             reply_markup=None if err else _lecture_broadcast_markup(user_id, al_state))
@@ -18327,7 +18928,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "alcancel":
         al_state = ADD_LECTURE_STATE.pop(user_id, None)
         if not al_state:
-            await query.edit_message_text("⚠️ مفيش محاضرة مفتوحة دلوقتي.")
+            await query.answer("مفيش محاضرة مفتوحة دلوقتي.")   # quiet toast — don't overwrite what the message already shows
             return
         dropped = await _cancel_add_lecture(al_state)
         await query.edit_message_text(
@@ -18436,6 +19037,79 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # eqatti:<idx>  -> arm AWAITING_EQ_ATTACH kind=image, next photo
     # eqattxc:/eqattxi:<idx> -> remove the case study / image
     # where <idx> = year:mod_idx:subj_idx:lec_idx:mid (the eqq: shape).
+    # ── ↪️ EXTEND a question's case / image to the next questions ──
+    # eqext:<idx>               pick the LAST question to extend to (number buttons)
+    # eqextgo:<idx>:<N>         confirmation (how many questions, how many get replaced)
+    # eqextok:<idx>:<N>         do it: copy onto questions (this+1 .. N), save + channel backup
+    # <idx> = year:mod:subj:lec:mid. All start with "eq", so the admin + year gate above covers them.
+    if query.data.startswith(("eqext:", "eqextgo:", "eqextok:")):
+        parts = query.data.split(":")
+        prefix, year = parts[0], parts[1]
+        mod_idx, subj_idx, lec_idx, mid = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+        target_no = int(parts[6]) if len(parts) > 6 else None
+        idx = f"{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}"
+        back_row = [InlineKeyboardButton("🔙 رجوع للسؤال", callback_data=f"eqq:{idx}")]
+        err, entry, lecture_key, ids = _eq_resolve_lecture(year, mod_idx, subj_idx, lec_idx)
+        if err or mid not in ids:
+            await query.edit_message_text(err or "⚠️ السؤال ده مش موجود دلوقتي — يمكن اتعدل من حتة تانية.")
+            return
+        has_case = any(c.get("mid") == mid for c in (entry.get("poll_case_studies") or []))
+        has_img = any(i.get("mid") == mid for i in (entry.get("poll_images") or []))
+        if not (has_case or has_img):
+            await query.edit_message_text("⚠️ السؤال ده مفيهوش case study ولا صورة يتمدّوا.",
+                                          reply_markup=InlineKeyboardMarkup([back_row]))
+            return
+        q_no = ids.index(mid) + 1
+        what = " + ".join(x for x, ok in (("📄 Case study", has_case), ("🖼 صورة", has_img)) if ok)
+        head = f"↪️ <b>Extend</b> — {html.escape(entry['name'])}\n{what} بتاع سؤال <b>{q_no}</b>"
+        if q_no >= len(ids):
+            await query.edit_message_text(f"{head}\n\nده آخر سؤال في المحاضرة — مفيش أسئلة بعده يتمد ليها.",
+                                          parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([back_row]))
+            return
+
+        if prefix == "eqext":
+            nums = list(range(q_no + 1, len(ids) + 1))[:96]   # a message holds at most 100 buttons
+            grid = [InlineKeyboardButton(str(n), callback_data=f"eqextgo:{idx}:{n}") for n in nums]
+            rows = [grid[i:i + 6] for i in range(0, len(grid), 6)] + [back_row]
+            await query.edit_message_text(
+                f"{head}\n\nاختار <b>آخر سؤال</b> عايزه يتمد ليه (من {q_no + 1} لـ {len(ids)}):",
+                parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
+            return
+
+        if target_no is None or not (q_no + 1 <= target_no <= len(ids)):
+            await query.edit_message_text("⚠️ الرقم ده مش صالح — اختار تاني.",
+                                          reply_markup=InlineKeyboardMarkup([back_row]))
+            return
+        targets = ids[q_no:target_no]
+        tset = set(targets)
+        repl_case = has_case and sum(1 for c in (entry.get("poll_case_studies") or []) if c.get("mid") in tset)
+        repl_img = has_img and sum(1 for i in (entry.get("poll_images") or []) if i.get("mid") in tset)
+
+        if prefix == "eqextgo":
+            warn = ""
+            if repl_case or repl_img:
+                bits = ([f"{repl_case} case"] if repl_case else []) + ([f"{repl_img} صورة"] if repl_img else [])
+                warn = f"\n⚠️ هيستبدل: {' + '.join(bits)} موجودين أصلاً على الأسئلة دي."
+            await query.edit_message_text(
+                f"{head}\n\nهيتمد لحد سؤال <b>{target_no}</b> — يعني الأسئلة <b>{q_no + 1}–{target_no}</b> "
+                f"({len(targets)} سؤال).{warn}\n"
+                "<i>الـ case بيظهر للطالب مرة واحدة قبل أول سؤال في المجموعة.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Extend", callback_data=f"eqextok:{idx}:{target_no}"),
+                     InlineKeyboardButton("❌ Cancel", callback_data=f"eqext:{idx}")],
+                    back_row]))
+            return
+
+        # eqextok
+        done = _eq_extend_attachments(entry, ids, mid, target_no)
+        await save_quiz_index(year)
+        await backup_quiz_to_channel(context, year)
+        await query.edit_message_text(
+            f"✅ اتمدّ {what} من سؤال <b>{q_no}</b> لحد سؤال <b>{target_no}</b> ({len(done['targets'])} سؤال).",
+            parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([back_row]))
+        return
+
     if query.data.startswith(("eqatt:", "eqattc:", "eqatti:", "eqattxc:", "eqattxi:")):
         prefix, year, mod_str, subj_str, lec_str, mid_str = query.data.split(":")
         mod_idx, subj_idx, lec_idx, mid = int(mod_str), int(subj_str), int(lec_str), int(mid_str)
@@ -18548,17 +19222,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             opts_text = _eq_options_text(status)
             att_line  = _eq_attachment_line(QUIZ_INDEX[year][lecture_key], num)
             idx = f"{year}:{m['mod_idx']}:{m['subj_idx']}:{m['lec_idx']}:{num}"
-            await query.edit_message_text(
+            await _eq_present(
+                context, chat_id, user_id, QUIZ_INDEX[year][lecture_key], num,
                 f"✏️ <b>{html.escape(m['lecture_name'])}</b> — {subject_label(m['subject'])}\n\n"
                 f"❓ {html.escape(m['question'])}\n\n{opts_text}"
                 + (f"\n\n{att_line}" if att_line else ""),
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
+                InlineKeyboardMarkup([
                     [InlineKeyboardButton("🗑 Delete this poll", callback_data=f"eqsrchdel:{token}:{num}")],
                     [InlineKeyboardButton("✏️ Edit this poll", callback_data=f"eqedit:{idx}")],
                     [InlineKeyboardButton("📎 Add case / image", callback_data=f"eqatt:{idx}")],
                     [InlineKeyboardButton("🔙 رجوع للنتائج", callback_data=f"eqsrchpage:{token}:{state['page']}")],
                 ]),
+                replace_message=query.message,
             )
             return
 
@@ -18630,52 +19305,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # position — see the comment on the eqlecture: button-building above.
     if query.data.startswith("eqq:"):
         _, year, mod_idx_str, subj_idx_str, lec_idx_str, mid_str = query.data.split(":")
-        mod_idx, subj_idx, lec_idx, mid = int(mod_idx_str), int(subj_idx_str), int(lec_idx_str), int(mid_str)
-        if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
-            return
-        modules = ready_modules(year)
-        if mod_idx >= len(modules):
-            await query.edit_message_text("⚠️ الموديول ده مش موجود دلوقتي.")
-            return
-        module = modules[mod_idx]
-        subjects = ready_subjects(year, module)
-        if subj_idx >= len(subjects):
-            await query.edit_message_text("⚠️ المادة دي مش موجودة دلوقتي.")
-            return
-        subject = subjects[subj_idx]
-        names = ready_lecture_keys(year, module, subject)
-        if lec_idx >= len(names):
-            await query.edit_message_text("⚠️ المحاضرة دي مش موجودة دلوقتي.")
-            return
-        lecture_key = names[lec_idx]
-        entry = QUIZ_INDEX[year][lecture_key]
-        ids = entry["ids"]
-        if mid not in ids:
-            await query.edit_message_text("⚠️ السؤال ده مش موجود دلوقتي — يمكن اتعدل من حتة تانية.")
-            return
-        q_pos = ids.index(mid)   # display-only (e.g. "3/12") — never used to look anything up
-        status = next((v for v in QUIZ_POLL_STATUS[year].values() if v["message_id"] == mid), None)
-        preview = html.escape(status["question"]) if status and status.get("question") else "؟؟؟"
-        opts_text = _eq_options_text(status)
-        att_line  = _eq_attachment_line(entry, mid)
-
-        buttons = [
-            [InlineKeyboardButton("✏️ Edit this poll", callback_data=f"eqedit:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}")],
-            [InlineKeyboardButton("📎 Add case / image", callback_data=f"eqatt:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}")],
-            [InlineKeyboardButton("🗑 Delete this poll", callback_data=f"eqdel:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}")],
-            [InlineKeyboardButton("➕ Insert new poll after", callback_data=f"eqins:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{mid}")],
-            [InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
-        ]
-        await query.edit_message_text(
-            f"✏️ <b>{entry['name']}</b> — سؤال {q_pos + 1}/{len(ids)}\n\n"
-            f"❓ {preview}\n\n"
-            + (f"{opts_text}\n\n" if opts_text else "")
-            + (f"{att_line}\n\n" if att_line else "")
-            + "اختار الإجراء:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(buttons),
-        )
+        await _eq_open_question(context, query.message.chat_id, user_id, year,
+                                int(mod_idx_str), int(subj_idx_str), int(lec_idx_str), int(mid_str),
+                                replace_message=query.message)
         return
 
     # ── EQDEL: remove this question from the lecture's index + poll status ──
@@ -19789,7 +20421,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── Admin: /daily_module — per-year scope: module, optionally specific
     # lectures (dqy:/dqm:/dql:/dqla:/dqlp:/dqsave:/dqmall:/dq_scope_off:) ──
     _dq_cmd = query.data.split(":", 1)[0]
-    if _dq_cmd in ("dqy", "daily_module_years", "dqm", "dql", "dqla", "dqlp", "dqsave", "dqmall", "dq_scope_off"):
+    if _dq_cmd in ("dqy", "daily_module_years", "dqm", "dql", "dqla", "dqlp", "dqsave", "dqmall", "dq_scope_off",
+                   "dqx", "dqxm", "dqxclr"):
         if not is_creator(update):
             await query.edit_message_text(MSG_ADMIN_ONLY)
             return
@@ -19817,6 +20450,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text(f"📭 مفيش موديولات متظبطة لـ {year_label(year)} لسه.")
                 return
             buttons = [[InlineKeyboardButton(module_label(m), callback_data=f"dqm:{year}:{i}")] for i, m in enumerate(modules)]
+            buttons.append([InlineKeyboardButton("➕ محاضرات من موديولات تانية", callback_data=f"dqx:{year}")])
             if get_daily_quiz_scope(year):
                 buttons.append([InlineKeyboardButton("🔓 شيل التحديد (رجّع الافتراضي)", callback_data=f"dq_scope_off:{year}")])
             buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="daily_module_years")])
@@ -19839,6 +20473,59 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             DQ_PICK[user_id] = {
                 "year": year, "module": module, "items": items, "page": 0,
                 "sel": {key for _s, key in items if QUIZ_INDEX[year].get(key, {}).get("uid") in keep},
+            }
+            text, markup = _dq_pick_view(user_id)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+
+        if _dq_cmd in ("dqx", "dqxm", "dqxclr"):
+            # ➕ lectures from OTHER modules next to the main one (e.g. a few Research lectures with Genitourinary)
+            scope_now = get_daily_quiz_scope(year)
+            base_module = scope_now["module"] if scope_now else DAILY_QUIZ_ACTIVE_MODULE.get(year)
+            back_mods = InlineKeyboardButton("🔙 رجوع", callback_data=f"dqy:{year}")
+            if not base_module:
+                await query.edit_message_text(
+                    f"⚠️ حدد الموديول الأساسي لـ {year_label(year)} الأول، بعدين ضيف محاضرات من موديولات تانية.",
+                    reply_markup=InlineKeyboardMarkup([[back_mods]]))
+                return
+            if _dq_cmd == "dqxclr":
+                await set_daily_quiz_scope(year, base_module, (scope_now or {}).get("lectures"), extra=[])
+                await backup_settings_to_channel(context)
+                await admin_log(context, "🎯 Daily Quiz extras cleared", f"{year_label(year)}", query.from_user)
+                await query.edit_message_text(
+                    f"✅ اتشالت المحاضرات الإضافية من {year_label(year)} — دلوقتي: {_daily_scope_summary(year)}",
+                    parse_mode=ParseMode.HTML, reply_markup=back_years)
+                return
+            others = [m for m in ready_modules(year) if m != base_module]
+            if _dq_cmd == "dqx":
+                DQ_PICK.pop(user_id, None)
+                if not others:
+                    await query.edit_message_text(
+                        f"📭 مفيش موديولات تانية جاهزة في {year_label(year)}.",
+                        reply_markup=InlineKeyboardMarkup([[back_mods]]))
+                    return
+                buttons = [[InlineKeyboardButton(module_label(m), callback_data=f"dqxm:{year}:{i}")]
+                           for i, m in enumerate(others)]
+                if _daily_scope_extra(scope_now):
+                    buttons.append([InlineKeyboardButton("🧹 شيل كل المحاضرات الإضافية", callback_data=f"dqxclr:{year}")])
+                buttons.append([back_mods])
+                await query.edit_message_text(
+                    f"➕ <b>{year_label(year)}</b> — الموديول الأساسي: <b>{html.escape(module_label(base_module))}</b>\n"
+                    f"دلوقتي: {_daily_scope_summary(year)}\n\n"
+                    "اختار الموديول اللي عايز تضيف منه محاضرات للـ Daily Quiz:",
+                    parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
+                return
+            # dqxm: a module's lecture picker (multi-select) — same screen as the main picker, in "extra" mode
+            xi = int(parts[2])
+            if xi >= len(others):
+                await query.edit_message_text("⚠️ الموديول ده مش موجود دلوقتي.")
+                return
+            module = others[xi]
+            items = _dq_pick_items(year, module)
+            have = set(_daily_scope_extra(scope_now))
+            DQ_PICK[user_id] = {
+                "year": year, "module": module, "items": items, "page": 0, "mode": "extra",
+                "sel": {key for _s, key in items if QUIZ_INDEX[year].get(key, {}).get("uid") in have},
             }
             text, markup = _dq_pick_view(user_id)
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -19877,6 +20564,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # dqsave / dqmall — write the scope
         module = st["module"]
+        if st.get("mode") == "extra":
+            # ➕ extra lectures from another module: replace THIS module's share of the scope's extra list
+            scope_now = get_daily_quiz_scope(year)
+            base_module = scope_now["module"] if scope_now else DAILY_QUIZ_ACTIVE_MODULE.get(year)
+            if not base_module:
+                await query.edit_message_text("⚠️ الموديول الأساسي مش متحدد — افتح /daily_module تاني.", reply_markup=back_years)
+                return
+            keys = [key for _s, key in st["items"]] if _dq_cmd == "dqmall" else [key for _s, key in st["items"] if key in st["sel"]]
+            new_uids, is_new = [], False
+            for key in keys:
+                uid_, new_ = _lecture_uid(year, key)
+                new_uids.append(uid_)
+                is_new = is_new or new_
+            if is_new:
+                await save_quiz_index(year)
+                await backup_quiz_to_channel(context, year)
+            this_module_uids = {QUIZ_INDEX[year][key].get("uid") for _s, key in st["items"] if key in QUIZ_INDEX[year]}
+            kept = [u for u in _daily_scope_extra(scope_now) if u not in this_module_uids]
+            DQ_PICK.pop(user_id, None)
+            await set_daily_quiz_scope(year, base_module, (scope_now or {}).get("lectures"), extra=kept + new_uids)
+            await backup_settings_to_channel(context)
+            await admin_log(context, "🎯 Daily Quiz extras",
+                            f"{year_label(year)}: {_daily_scope_summary(year)}", query.from_user)
+            await query.edit_message_text(
+                f"✅ Daily Quiz لـ {year_label(year)} دلوقتي: {_daily_scope_summary(year)}\n\n"
+                "(المحاضرات الإضافية بتدخل في الأسئلة جنب الموديول الأساسي. "
+                "كويز النهاردة لو اتبني خلاص فالتغيير بيبان من بكرة.)",
+                parse_mode=ParseMode.HTML, reply_markup=back_years)
+            return
         uids = None
         if _dq_cmd == "dqsave":
             chosen = [key for _s, key in st["items"] if key in st["sel"]]
@@ -22143,14 +22859,51 @@ def _backup_is_duplicate(key: str, data) -> bool:
         _backup_close(data)
     return dup
 
+# A backup upload that times out / hits a network blip is retried quietly: the first try plus
+# BACKUP_UPLOAD_RETRIES more (5 s, 15 s, 30 s apart), each with longer timeouts than the library default.
+# Only when ALL of them fail does the caller see the exception (= the "Channel backup problem" alert).
+# Errors that retrying can't fix (BadRequest: file too big / chat not found, Forbidden: no rights) fail at once.
+BACKUP_UPLOAD_RETRIES = 3
+BACKUP_UPLOAD_BACKOFF = (5, 15, 30)
+BACKUP_UPLOAD_TIMEOUTS = {"connect_timeout": 15, "read_timeout": 45, "write_timeout": 45, "pool_timeout": 15}
+# key -> (filename, bytes) of the last backup that could NOT be uploaded after every retry. It powers the
+# alert's "send it here" button and is dropped on the next successful upload (so it only ever holds a file
+# while a backup is actually failing; the bytes are the same object the InputFile already holds).
+_BACKUP_FAILED_PAYLOAD: dict = {}
+
 async def _send_backup_doc(bot, key: str, data, **kwargs):
-    """send_document for a backup, plus: remember what was sent (duplicate check) and count the bytes (/health).
+    """send_document for a backup, plus: retry transient failures (see BACKUP_UPLOAD_RETRIES), remember what was
+    sent (duplicate check) and count the bytes (/health).
     `data` is the backup as bytes or as a file object; a file object is closed here, success or failure."""
     try:
-        sent = await bot.send_document(**kwargs)
+        sent, last_err = None, None
+        for attempt in range(BACKUP_UPLOAD_RETRIES + 1):
+            try:
+                sent = await bot.send_document(**{**BACKUP_UPLOAD_TIMEOUTS, **kwargs})
+                break
+            except RetryAfter as e:
+                last_err = e
+                wait = min(float(getattr(e, "retry_after", 5) or 5) + 1, 60)
+            except BadRequest:
+                raise   # not transient (BadRequest is a NetworkError subclass, so it must be caught first)
+            except (TimedOut, NetworkError) as e:
+                last_err = e
+                wait = BACKUP_UPLOAD_BACKOFF[min(attempt, len(BACKUP_UPLOAD_BACKOFF) - 1)]
+            if attempt >= BACKUP_UPLOAD_RETRIES:
+                break
+            print(f"BACKUP UPLOAD ({key}) attempt {attempt + 1}/{BACKUP_UPLOAD_RETRIES + 1} failed "
+                  f"({type(last_err).__name__}: {last_err}) — retrying in {wait:.0f}s")
+            await asyncio.sleep(wait)
+        if sent is None:
+            _doc = kwargs.get("document")
+            _content = getattr(_doc, "input_file_content", None)
+            if _content is not None:
+                _BACKUP_FAILED_PAYLOAD[key] = (getattr(_doc, "filename", None) or f"{key}.bin", _content)
+            raise last_err
         digest, size = _backup_fingerprint(data)
     finally:
         _backup_close(data)
+    _BACKUP_FAILED_PAYLOAD.pop(key, None)
     _BACKUP_LAST_HASH[key] = digest
     _BACKUP_LAST_OK[key] = time.time()
     today = datetime.now(DAILY_QUIZ_TZ).strftime("%Y-%m-%d")
@@ -24468,6 +25221,75 @@ async def import_analytics_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode=ParseMode.HTML,
     )
 
+# ── "Channel backup problem" alert buttons ──────────────────────────
+# [🔁 Retry it]      runs that backup again right now (throttle bypassed) and reports back in a NEW message.
+# [📎 Send it here]  sends the backup file that couldn't be uploaded to this chat, so it can be kept / imported.
+# Neither button edits or deletes the alert, so they can be pressed again.
+BKALERT_CB = "bkalert"
+
+def _backup_retry_fn(key: str):
+    return {
+        "analytics":       backup_analytics_to_channel,
+        "settings":        backup_settings_to_channel,
+        "lecture_results": backup_lecture_results_to_channel,
+        "mistakes_bank":   backup_mistakes_bank_to_channel,
+    }.get(key)
+
+async def backup_alert_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user if query else None
+    if not user or not (user.id == ADMIN_ID or user.id in SUPERADMIN_IDS):
+        if query:
+            await query.answer("Creator only.", show_alert=True)
+        raise ApplicationHandlerStop
+    parts = (query.data or "").split(":")
+    action, key = (parts[1], parts[2]) if len(parts) >= 3 else ("", "")
+    msg = query.message
+    if action == "retry":
+        fn = _backup_retry_fn(key)
+        if fn is None or msg is None:
+            await query.answer("Nothing to retry for that.", show_alert=True)
+            raise ApplicationHandlerStop
+        await query.answer("🔁 Retrying…")
+
+        async def _run_retry():
+            status = await msg.reply_text(f"⏳ Retrying the {key} backup…")
+            try:
+                await fn(context, force=True)
+                if key in _BACKUP_FAILED_PAYLOAD:
+                    result = f"❌ {key}: still failing after another full round of retries — check the logs, or use 📎 Send it here."
+                else:
+                    result = f"✅ {key}: uploaded and pinned — the channel backup is current again."
+            except Exception as e:
+                result = f"❌ {key}: retry crashed — {html.escape(type(e).__name__)}: {html.escape(str(e))[:300]}"
+            try:
+                await status.edit_text(result, parse_mode=ParseMode.HTML)
+            except Exception as e:
+                print("BACKUP ALERT retry status edit failed:", e)
+        context.application.create_task(_run_retry())   # background: a retry round can take minutes, don't stall other updates
+    elif action == "here":
+        payload = _BACKUP_FAILED_PAYLOAD.get(key)
+        if payload is None or msg is None:
+            await query.answer("Nothing waiting — the last upload already went through ✅", show_alert=True)
+            raise ApplicationHandlerStop
+        await query.answer("📎 Sending…")
+        fname, content = payload
+
+        async def _run_send():
+            try:
+                await context.bot.send_document(
+                    chat_id=msg.chat_id,
+                    document=InputFile(BytesIO(content), filename=fname),
+                    caption=f"📎 {key} backup — NOT uploaded to its channel (every retry failed). Keep it, or send it back to me to import.",
+                    connect_timeout=20, read_timeout=120, write_timeout=120, pool_timeout=20,
+                )
+            except Exception as e:
+                await msg.reply_text(f"❌ Couldn't send it here either: {type(e).__name__}: {e}")
+        context.application.create_task(_run_send())
+    else:
+        await query.answer()
+    raise ApplicationHandlerStop
+
 # ═══════════════════════════════════════════════════════════════
 # BACKUP ZIP IMPORT — send the daily export zip (quizician_backup_YYYY-MM-DD.zip, the one the bot posts to
 # ERROR_LOG_GROUP_ID at 03:00 Cairo) to the bot in a private chat and use it to restore data.
@@ -24487,6 +25309,12 @@ async def import_analytics_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
 # restart would restore the old pin over it).
 # ═══════════════════════════════════════════════════════════════
 _IMPORT_ZIP_NAME_RE = re.compile(r"^quizician_backup.*\.zip$", re.I)
+# A SINGLE file works too (no need for the whole daily zip): analytics.json / settings.json / lecture_results.json /
+# mistakes_bank.json / users.json / stats_history.json, or one channel backup zip such as analytics_2026-11-29_1530.zip.
+# Only the system(s) in the file are touched; everything else is left exactly as it is.
+_IMPORT_SINGLE_RE = re.compile(
+    r"^(analytics|settings|lecture_results|mistakes_bank|users|stats_history)(?:[_\-. ].*)?\.(json|zip)$", re.I)
+_IMPORT_UNI_BASES = ("analytics", "settings", "lecture_results", "mistakes_bank")
 _IMPORT_MEMBERS = ("settings.json", "analytics.json", "lecture_results.json",
                    "mistakes_bank.json", "users.json", "stats_history.json")
 _IMPORT_MAX_UNZIPPED = 200 * 1024 * 1024
@@ -24733,28 +25561,61 @@ def _import_summary_lines(st: dict, mode: str) -> list:
 def _import_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔀 Merge (keep current, add what's missing)", callback_data=f"{IMPORT_CB}:merge")],
-        [InlineKeyboardButton("♻️ Replace with the zip", callback_data=f"{IMPORT_CB}:replace")],
+        [InlineKeyboardButton("♻️ Replace with this file", callback_data=f"{IMPORT_CB}:replace")],
         [InlineKeyboardButton("❌ Cancel", callback_data=f"{IMPORT_CB}:cancel")],
     ])
 
+def _import_parse_any(raw: bytes, filename: str) -> dict:
+    """{member name: parsed JSON} from whatever was sent: the daily zip (several members), a zip holding just some of
+    them, ONE json file (analytics.json ...), or one channel backup zip (<base>_mfm.json + <base>_mnu.json).
+    Runs in a worker thread; builds new objects only."""
+    m = _IMPORT_SINGLE_RE.match(filename or "")
+    base = m.group(1).lower() if m else None
+    if zipfile.is_zipfile(BytesIO(raw)):
+        parsed = _import_parse_zip(raw)
+        if parsed:
+            return parsed
+        if base in _IMPORT_UNI_BASES:
+            try:
+                parts = _read_university_backup(raw, base)   # channel zip: both universities merged back into one
+            except Exception as e:
+                raise ValueError(str(e))
+            if base == "mistakes_bank":
+                merged = [x for part in parts if isinstance(part, list) for x in part]
+            else:
+                merged = {}
+                for part in parts:
+                    if isinstance(part, dict):
+                        merged.update(part)
+            return {f"{base}.json": merged}
+        raise ValueError("the zip has none of the backup files I know (settings / analytics / lecture_results / "
+                         "mistakes_bank / users / stats_history)")
+    if base is None:
+        raise ValueError("I don't recognise that file name — name it analytics.json / settings.json / "
+                         "lecture_results.json / mistakes_bank.json / users.json / stats_history.json, or send a backup zip")
+    try:
+        return {f"{base}.json": json.loads(raw.decode("utf-8-sig"))}
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"{base}.json isn't valid JSON ({e})")
+
 async def _import_stage(update: Update, context: ContextTypes.DEFAULT_TYPE, doc) -> None:
-    """Downloads + validates the zip and shows the preview with the Merge / Replace / Cancel buttons."""
+    """Downloads + validates the file and shows the preview with the Merge / Replace / Cancel buttons."""
     msg, uid = update.effective_message, update.effective_user.id
-    note = await msg.reply_text("⏳ Reading the backup zip…")
+    note = await msg.reply_text("⏳ Reading the backup file…")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         raw = bytes(await tg_file.download_as_bytearray())
-        parsed = await asyncio.to_thread(_import_parse_zip, raw)
+        parsed = await asyncio.to_thread(_import_parse_any, raw, doc.file_name or "")
         data, notes = _import_validate(parsed)
         if not data:
             raise ValueError("none of the data files in it looked usable" + (": " + "; ".join(notes) if notes else ""))
     except Exception as e:
-        await note.edit_text(f"❌ Couldn't use that zip: {html.escape(str(e))}", parse_mode=ParseMode.HTML)
+        await note.edit_text(f"❌ Couldn't use that file: {html.escape(str(e))}", parse_mode=ParseMode.HTML)
         return
     _IMPORT_PENDING[uid] = {"data": data, "name": doc.file_name or "backup.zip", "ts": time.time()}
     _objs, st = _import_plan("merge", data)
-    lines = [f"📦 <b>Backup zip:</b> <code>{html.escape(doc.file_name or 'backup.zip')}</code>", "",
-             "If you tap <b>Merge</b>, this happens:"] + _import_summary_lines(st, "merge")
+    lines = [f"📦 <b>Backup file:</b> <code>{html.escape(doc.file_name or 'backup.zip')}</code>", "",
+             "If you tap <b>Merge</b>, this happens (only the data in this file is touched):"] + _import_summary_lines(st, "merge")
     if "mistakes" in data:
         lines.append("<i>(Mistakes already cleared since the zip was made can come back.)</i>")
     for n in notes:
@@ -24821,19 +25682,23 @@ async def _import_apply(context: ContextTypes.DEFAULT_TYPE, mode: str, uid: int)
 
     # 4. make the channel backups hold the imported data. The Creator vouches for this data, so the "restore failed,
     #    backups blocked" flags are cleared, then each backup is force-uploaded (throttle bypassed).
-    for key in ("analytics", "settings", "lecture_results", "mistakes_bank"):
-        RESTORE_OK[key] = True
     uploads = []
-    for label, fn in (("analytics", backup_analytics_to_channel), ("settings", backup_settings_to_channel),
-                      ("lecture results", backup_lecture_results_to_channel), ("mistakes bank", backup_mistakes_bank_to_channel)):
+    for dkey, rkey, label, fn in (("analytics", "analytics", "analytics", backup_analytics_to_channel),
+                                  ("settings", "settings", "settings", backup_settings_to_channel),
+                                  ("lecture_results", "lecture_results", "lecture results", backup_lecture_results_to_channel),
+                                  ("mistakes", "mistakes_bank", "mistakes bank", backup_mistakes_bank_to_channel)):
+        if dkey not in data:
+            continue   # a single-file import leaves the other systems and their channel backups alone
+        RESTORE_OK[rkey] = True
         try:
             await fn(context, force=True)
         except Exception as e:
             uploads.append(f"⚠️ {label} channel backup failed: {html.escape(str(e))}")
-    try:
-        await backup_storage_to_channel(context, force=True)   # users + stats history ride in the Storage zip
-    except Exception as e:
-        uploads.append(f"⚠️ storage channel backup failed: {html.escape(str(e))}")
+    if "users" in data or "stats" in data:
+        try:
+            await backup_storage_to_channel(context, force=True)   # users + stats history ride in the Storage zip
+        except Exception as e:
+            uploads.append(f"⚠️ storage channel backup failed: {html.escape(str(e))}")
 
     summary = _import_summary_lines(st, mode)
     await admin_log(context, "📥 Backup zip imported",
@@ -24857,7 +25722,9 @@ async def import_backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = reply.document if reply else None
     if not doc:
         await update.message.reply_text(
-            "Send me the daily backup zip (quizician_backup_….zip) and I'll show you what it would change.\n"
+            "Send me the daily backup zip (quizician_backup_….zip) — or just ONE file (analytics.json, settings.json, "
+            "lecture_results.json, mistakes_bank.json, users.json, stats_history.json, or a single channel backup zip) — "
+            "and I'll show you what it would change.\n"
             "If the file has a different name, reply to it with /import_backup."
         )
         return
@@ -24921,7 +25788,8 @@ class _BackupZipFilter(filters.MessageFilter):
         user, doc = message.from_user, message.document
         if not user or not doc or message.chat.type != "private" or user.id not in SUPERADMIN_IDS:
             return False
-        return bool(_IMPORT_ZIP_NAME_RE.match(doc.file_name or ""))
+        name = doc.file_name or ""
+        return bool(_IMPORT_ZIP_NAME_RE.match(name) or _IMPORT_SINGLE_RE.match(name))
 
 
 async def _migrate_legacy_bookmarks_into_mistakes_bank() -> None:
@@ -25810,11 +26678,13 @@ app.add_handler(CommandHandler("import_analytics",  import_analytics_cmd))
 app.add_handler(CommandHandler("import_backup",     import_backup_cmd))
 app.add_handler(MessageHandler(_BackupZipFilter(), import_backup_doc), group=-1)
 app.add_handler(CallbackQueryHandler(import_backup_cb, pattern=r"^" + IMPORT_CB + ":"), group=-1)
+app.add_handler(CallbackQueryHandler(backup_alert_cb, pattern=r"^" + BKALERT_CB + ":"), group=-1)
 app.add_handler(CommandHandler("reset_analytics",   reset_analytics_cmd))
 app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 # Quiz channel
 app.add_handler(CommandHandler("quiz",            quiz_lectures_cmd))
 app.add_handler(CommandHandler("daily_module",     daily_module_cmd))
+app.add_handler(CommandHandler("previewboard",     previewboard_cmd))
 app.add_handler(CommandHandler("time",             time_cmd))
 app.add_handler(CommandHandler("quiz_list",       quiz_list_cmd))
 app.add_handler(CommandHandler("quiz_delete",     quiz_delete_cmd))
