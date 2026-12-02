@@ -4717,11 +4717,28 @@ async def _lb_entry_animation(context, chat_id: int, title: str, rows: list, pos
     except Exception as e:
         print(f"LB ANIMATION ({chat_id}) skipped: {type(e).__name__}: {e}")
 
-def _spawn_lb_animation(context, chat_id: int, payload: dict | None) -> None:
-    """Starts the animation in the background (never blocks or breaks the quiz-finish flow)."""
+LB_ANIM_CONCURRENCY = 6       # animations running at once (each is ~1 Telegram call/second) — keeps a mass reveal under the flood limits
+LB_ANIM_REVEAL_MAX = 300      # a timed event with more finishers than this skips the reveal animation (it would take too long)
+_LB_ANIM_SEM = None
+
+def _lb_sem():
+    global _LB_ANIM_SEM
+    if _LB_ANIM_SEM is None:
+        _LB_ANIM_SEM = asyncio.Semaphore(LB_ANIM_CONCURRENCY)
+    return _LB_ANIM_SEM
+
+async def _lb_run(context, chat_id: int, payload) -> None:
+    async with _lb_sem():
+        data = payload() if callable(payload) else payload   # a callable builds the (big) board only when its turn comes
+        if data:
+            await _lb_entry_animation(context, chat_id, **data)
+
+def _spawn_lb_animation(context, chat_id: int, payload) -> None:
+    """Starts the animation in the background (never blocks or breaks the quiz-finish flow).
+    `payload` = the kwargs dict, or a zero-argument function that returns it (or None)."""
     if payload:
         try:
-            context.application.create_task(_lb_entry_animation(context, chat_id, **payload))
+            context.application.create_task(_lb_run(context, chat_id, payload))
         except Exception as e:
             print(f"LB ANIMATION couldn't start: {e}")
 
@@ -11820,6 +11837,7 @@ def _event_menu_rows(user_id) -> list:
     live = [
         (eid, ev) for eid, ev in EVENTS.items()
         if ev.get("year") == year and ev.get("live") and not ev.get("ended") and _event_has_items(ev)
+        and not ev.get("group")   # 👥 group-hosted events run in their group, not in the DMs
     ]
     live.sort(key=lambda t: t[1].get("published_at") or t[1].get("created_at") or 0)
     return [[_event_green_button(ev["name"], f"evtu_open:{eid}")] for eid, ev in live]
@@ -11878,6 +11896,261 @@ def _event_is_once(ev: dict) -> bool:
     have no flag and stay unlocked, exactly as before)."""
     return (ev or {}).get("attempts") == "once"
 
+# ═══════════════════════════════════════════════════════════════
+# 👥 GROUP-HOSTED EVENTS — the bot runs the event inside a public group: it posts one quiz poll at a time, each with
+# a timer (the poll closes by itself when the time is up), then — after a short pause — the next one; at the end it
+# posts the leaderboard in the group. Anyone in the group can answer (no /start needed); their answers come through
+# the non-anonymous poll's answers. State lives on the event as ev["group"] (so it survives restarts):
+#   {"chat_id","label","seconds","status": idle|running|done|stopped, "start_at", "idx" (next question), "cur": the poll
+#    in flight {"idx","qid","poll_id","msg_id","sent_at","ends_at"} or None, "next_at", "total", "answers": {uid: {name, reg,
+#    ans: {qid: [chosen option, seconds taken]}}}}
+# A repeating job (_event_group_tick) drives it; nothing else sends group questions.
+# ═══════════════════════════════════════════════════════════════
+EVENT_GROUPS = [
+    (-1004348171172, "Medify Chatting group"),
+    (-1003887304129, "جروب الرجاله"),
+]
+EVENT_GROUP_TIMER_CHOICES = (15, 20, 30, 45, 60, 90)
+EVENT_GROUP_GAP_SECONDS = 4        # pause between a question closing and the next one going out
+EVENT_GROUP_TOP_ROWS = 10          # rows of the final leaderboard posted in the group
+GROUP_EVENT_POLLS: dict = {}       # poll_id -> {"eid","qid"} for the polls in flight (rebuilt from ev["group"]["cur"] after a restart)
+_EVENT_GROUP_BUSY: set = set()     # event ids whose step is running right now (the tick never overlaps itself)
+
+def _event_group_status_text(ev: dict) -> str:
+    g = ev.get("group") or {}
+    st = g.get("status")
+    if st == "running":
+        total = int(g.get("total") or len(ev.get("questions") or []) or 1)
+        n = (int(g["cur"]["idx"]) + 1) if g.get("cur") else min(int(g.get("idx") or 0) + 1, total)
+        return f"▶️ شغال — سؤال {n}/{total}"
+    if st == "done":
+        return "🏁 خلص"
+    if st == "stopped":
+        return "⏹ اتوقف"
+    return "⏸ لسه ماابتدأش" + (f" · ⏰ هيبدأ {_event_reveal_text(g['start_at'])}" if g.get("start_at") else "")
+
+def _event_group_rank(ev: dict) -> list:
+    """[{user_id, name, reg, correct, answered, duration}] best first: most correct, then least total answer time."""
+    g = ev.get("group") or {}
+    qs = {q.get("id"): q for q in (ev.get("questions") or [])}
+    rows = []
+    for uid_s, a in (g.get("answers") or {}).items():
+        try:
+            uid = int(uid_s)
+        except (TypeError, ValueError):
+            continue
+        correct, dur = 0, 0.0
+        for qid_s, pair in (a.get("ans") or {}).items():
+            try:
+                chosen, secs = pair[0], float(pair[1])
+                q = qs.get(int(qid_s))
+            except (TypeError, ValueError, IndexError):
+                continue
+            dur += secs
+            if q is not None and q.get("correct") == chosen:
+                correct += 1
+        rows.append({"user_id": uid, "name": a.get("name") or "?", "reg": bool(a.get("reg")),
+                     "correct": correct, "answered": len(a.get("ans") or {}), "duration": round(dur, 1)})
+    rows.sort(key=lambda r: (-r["correct"], r["duration"]))
+    return rows
+
+def _event_group_board_text(ev: dict) -> str:
+    g = ev.get("group") or {}
+    ranked = _event_group_rank(ev)
+    total = int(g.get("total") or len(ev.get("questions") or []))
+    head = f"🏁 <b>{html.escape(ev['name'])}</b> خلص!\n🏆 <b>Leaderboard</b>\n"
+    if not ranked:
+        return head + "\nمحدش شارك 😴"
+    lines = [head]
+    for i, r in enumerate(ranked[:EVENT_GROUP_TOP_ROWS]):
+        lines.append(_lb_row(i, r["name"], r["user_id"], f"{r['correct']}/{total} · ⏱️ {_format_duration(r['duration'])}",
+                             label=None if r["reg"] else "Guest"))
+    lines += ["", f"👥 {len(ranked)} شاركوا"]
+    return "\n".join(lines)
+
+def _event_group_record(pa) -> bool:
+    """A vote on a group-event poll. True = it was one of ours (the poll-answer gate then stops: no DM nudge to
+    people who never opened the bot, and no session code ever sees it). The first vote per question counts."""
+    info = GROUP_EVENT_POLLS.get(pa.poll_id)
+    if not info:
+        return False
+    ev = EVENTS.get(info["eid"])
+    g = (ev or {}).get("group")
+    cur = (g or {}).get("cur")
+    if not g or g.get("status") != "running" or not cur or cur.get("poll_id") != pa.poll_id:
+        return True
+    opts = list(pa.option_ids or [])
+    if not opts:
+        return True   # a retracted vote
+    uid = pa.user.id
+    a = g.setdefault("answers", {}).setdefault(str(uid), {"name": None, "reg": False, "ans": {}})
+    reg = has_nickname(uid)
+    a["reg"] = reg
+    a["name"] = get_nickname(uid) if reg else (pa.user.full_name or pa.user.first_name or "?")
+    key = str(cur["qid"])
+    if key not in a["ans"]:
+        elapsed = max(0.0, min(time.time() - float(cur.get("sent_at") or time.time()), float(g.get("seconds") or 0) or 9999))
+        a["ans"][key] = [opts[0], round(elapsed, 2)]
+    return True
+
+async def _event_group_notify_creator(context, ev: dict, text: str) -> None:
+    try:
+        if ev.get("created_by"):
+            await context.bot.send_message(chat_id=ev["created_by"], text=text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+async def _event_group_start(context, eid: str, ev: dict) -> tuple:
+    """Starts (or restarts) the run: fresh answers, first question after a short pause. (ok, message)."""
+    g = ev.get("group")
+    if not g:
+        return False, "الـ Event ده مش بتاع جروب."
+    if not ev.get("live") or ev.get("ended"):
+        return False, "الـ Event لازم يكون منشور وشغال."
+    if not ev.get("questions"):
+        return False, "مفيش أسئلة في الـ Event."
+    if g.get("status") == "running":
+        return False, "الـ Event شغال بالفعل."
+    g.update({"status": "running", "idx": 0, "cur": None, "answers": {}, "total": len(ev["questions"]),
+              "next_at": time.time() + EVENT_GROUP_GAP_SECONDS + 3, "start_at": None, "fails": 0, "last_case_group": None})
+    try:
+        await context.bot.send_message(
+            chat_id=g["chat_id"], parse_mode=ParseMode.HTML,
+            text=(f"🎬 <b>{html.escape(ev['name'])}</b>\n\n"
+                  f"📝 {g['total']} سؤال — كل سؤال ⏱ <b>{g['seconds']} ثانية</b>، والتالي بيجي لوحده بعد ما الوقت يخلص.\n"
+                  "جاهزين؟ الأول بعد ثواني… 🔥"))
+    except Exception as e:
+        g["status"] = "stopped"
+        await _event_persist_safe(context)
+        return False, f"معرفتش أبعت للجروب (البوت لازم يكون موجود وعنده صلاحية الإرسال): {e}"
+    await _event_persist_safe(context)
+    await admin_log(context, "👥 Group event started", f"{html.escape(ev['name'])} → {html.escape(g.get('label') or '')}", ev.get("created_by") or 0)
+    return True, "اتبدأ"
+
+async def _event_group_stop(context, ev: dict, note: str = "⏹ الـ Event اتوقف.") -> None:
+    g = ev.get("group") or {}
+    cur = g.get("cur")
+    if cur:
+        GROUP_EVENT_POLLS.pop(cur.get("poll_id"), None)
+        try:
+            await context.bot.stop_poll(chat_id=g["chat_id"], message_id=cur["msg_id"])
+        except Exception:
+            pass
+    g["cur"] = None
+    g["status"] = "stopped"
+    try:
+        await context.bot.send_message(chat_id=g["chat_id"], text=note)
+    except Exception:
+        pass
+    await _event_persist_safe(context)
+
+async def _event_group_finish(context, eid: str, ev: dict) -> None:
+    g = ev["group"]
+    g["status"], g["cur"] = "done", None
+    ranked = _event_group_rank(ev)
+    total = int(g.get("total") or len(ev.get("questions") or []))
+    # people who are registered also land on the event's normal leaderboard (best attempt kept)
+    for r in ranked:
+        if r["reg"] and r["user_id"] not in (ev.get("lb_hidden") or []):
+            new = {"user_id": r["user_id"], "name": get_nickname(r["user_id"]), "correct": r["correct"],
+                   "answered": r["answered"], "total": total, "duration": r["duration"], "wrong": []}
+            prev = ev.setdefault("results", {}).get(str(r["user_id"]))
+            if prev is None or (new["correct"], -new["duration"]) > (prev.get("correct", 0), -(prev.get("duration") or 0.0)):
+                ev["results"][str(r["user_id"])] = new
+    try:
+        await context.bot.send_message(chat_id=g["chat_id"], text=_event_group_board_text(ev), parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"GROUP EVENT: couldn't post the leaderboard ({eid}): {e}")
+        await _event_group_notify_creator(context, ev, f"⚠️ الـ Event خلص بس معرفتش أنشر الـ Leaderboard في الجروب: {html.escape(str(e))}")
+    await _event_persist_safe(context)
+    await admin_log(context, "🏁 Group event finished", f"{html.escape(ev['name'])} — {len(ranked)} شاركوا", ev.get("created_by") or 0)
+
+async def _event_group_send_question(context, eid: str, ev: dict, idx: int) -> None:
+    g = ev["group"]
+    q = ev["questions"][idx]
+    chat = g["chat_id"]
+    n, total = idx + 1, int(g.get("total") or len(ev["questions"]))
+    try:
+        _ck = _case_dedupe_key(q.get("case_group"), q.get("case"))
+        if q.get("case") and not (_ck is not None and g.get("last_case_group") == _ck):
+            await _send_case_study(context, chat, q["case"], q.get("case_entities"))
+        g["last_case_group"] = _ck
+        kwargs = dict(chat_id=chat, question=_numbered_question(q["question"], n), options=list(q["options"]),
+                      type="quiz", correct_option_id=q["correct"], is_anonymous=False,
+                      explanation=(q.get("explanation") or None), open_period=int(g["seconds"]))
+        _with_poll_description(kwargs, q.get("description"))
+        img = q.get("image")
+        if img and img.get("file_id"):
+            try:
+                msg = await context.bot.send_poll(**kwargs, media=InputMediaPhoto(img["file_id"]))
+            except Exception as e:
+                print(f"GROUP EVENT: poll media rejected, separate photo instead: {e}")
+                await context.bot.send_photo(chat_id=chat, photo=img["file_id"], has_spoiler=bool(img.get("spoiler")))
+                msg = await context.bot.send_poll(**kwargs)
+        else:
+            msg = await context.bot.send_poll(**kwargs)
+    except Exception as e:
+        g["fails"] = int(g.get("fails") or 0) + 1
+        print(f"GROUP EVENT ({eid}): couldn't send question {n}: {e}")
+        if g["fails"] >= 3:
+            g["status"] = "stopped"
+            await _event_persist_safe(context)
+            await _event_group_notify_creator(context, ev, f"⚠️ وقفت الـ Event <b>{html.escape(ev['name'])}</b>: معرفتش أبعت السؤال {n} للجروب 3 مرات ورا بعض ({html.escape(str(e))}).")
+        else:
+            g["next_at"] = time.time() + 5
+        return
+    g["fails"] = 0
+    now = time.time()
+    g["cur"] = {"idx": idx, "qid": q["id"], "poll_id": msg.poll.id, "msg_id": msg.message_id,
+                "sent_at": now, "ends_at": now + int(g["seconds"])}
+    GROUP_EVENT_POLLS[msg.poll.id] = {"eid": eid, "qid": q["id"]}
+    await _event_persist_safe(context)
+
+async def _event_group_step(context, eid: str, ev: dict, now: float) -> None:
+    g = ev["group"]
+    if ev.get("ended") or not ev.get("live"):
+        await _event_group_stop(context, ev, "⏹ الـ Event اتقفل.")
+        return
+    cur = g.get("cur")
+    if cur:
+        GROUP_EVENT_POLLS.setdefault(cur["poll_id"], {"eid": eid, "qid": cur["qid"]})   # rebuilt after a restart
+        if now < float(cur["ends_at"]) + 1.0:
+            return
+        GROUP_EVENT_POLLS.pop(cur["poll_id"], None)   # the poll closed itself; the next question comes after a pause
+        g["cur"], g["idx"], g["next_at"] = None, int(cur["idx"]) + 1, now + EVENT_GROUP_GAP_SECONDS
+        await _event_persist_safe(context)
+        return
+    if now < float(g.get("next_at") or 0):
+        return
+    if int(g.get("idx") or 0) >= len(ev.get("questions") or []):
+        await _event_group_finish(context, eid, ev)
+        return
+    await _event_group_send_question(context, eid, ev, int(g["idx"]))
+
+async def _event_group_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Repeating job (see MAIN): starts scheduled group events and moves every running one along."""
+    now = time.time()
+    for eid, ev in list(EVENTS.items()):
+        g = ev.get("group") if isinstance(ev, dict) else None
+        if not g or eid in _EVENT_GROUP_BUSY:
+            continue
+        due = g.get("status") == "idle" and g.get("start_at") and g["start_at"] <= now and ev.get("live") and not ev.get("ended")
+        if not due and g.get("status") != "running":
+            continue
+        _EVENT_GROUP_BUSY.add(eid)
+        try:
+            if due:
+                ok, msg = await _event_group_start(context, eid, ev)
+                if not ok:
+                    g["start_at"] = None
+                    await _event_group_notify_creator(context, ev, f"⚠️ الـ Event المجدول <b>{html.escape(ev['name'])}</b> ماابتدأش: {html.escape(msg)}")
+            else:
+                await _event_group_step(context, eid, ev, now)
+        except Exception as e:
+            print(f"GROUP EVENT ERROR ({eid}): {type(e).__name__}: {e}")
+        finally:
+            _EVENT_GROUP_BUSY.discard(eid)
+
 AWAITING_EVENT_LEVEL: dict = {}   # admin uid -> True while /event_start waits for the minimum level
 AWAITING_EVENT_REVEAL: dict = {}  # admin uid -> True while /event_start waits for the results time
 
@@ -11893,7 +12166,9 @@ _EVENT_GRADING_PROMPT = (
     "⚡ <b>علطول أول بأول</b> — الإجابة الصح بتظهر بعد كل سؤال.\n"
     "🏁 <b>مرة واحدة في الآخر</b> — النتيجة والمراجعة بعد آخر سؤال.\n"
     "⏳ <b>بعد وقت معين</b> — محدش يشوف نتيجته لما يخلص، والنتيجة والترتيب بيظهروا للكل في الوقت اللي تحدده، "
-    "وبعدها أي حد يقدر يعيد الـ Event براحته ويختار طريقة التصحيح."
+    "وبعدها أي حد يقدر يعيد الـ Event براحته ويختار طريقة التصحيح.\n"
+    "👥 <b>لايف في جروب</b> — البوت بيشغّل الـ Event جوه جروب عام: سؤال ورا التاني، كل سؤال بتايمر، "
+    "وبعد ما الوقت يخلص بيتبعت اللي بعده، وفي الآخر بيتنشر الـ Leaderboard في الجروب."
 )
 
 def _event_grading_markup() -> InlineKeyboardMarkup:
@@ -11901,6 +12176,7 @@ def _event_grading_markup() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("⚡ علطول أول بأول", callback_data="evta_gm:live")],
         [InlineKeyboardButton("🏁 مرة واحدة في الآخر", callback_data="evta_gm:end")],
         [InlineKeyboardButton("⏳ بعد وقت معين", callback_data="evta_gm:timed")],
+        [InlineKeyboardButton("👥 لايف في جروب", callback_data="evta_gm:group")],
     ])
 
 _EVENT_REVEAL_PROMPT = (
@@ -12022,6 +12298,11 @@ async def _event_begin(context, uid: int, year: str, send) -> None:
     if ev["grading"] == "timed":
         ev["reveal_at"] = float(pick.get("reveal_at") or 0) or (time.time() + 3600)
         ev["revealed"] = False
+    if ev["grading"] == "group":
+        _gi = min(int(pick.get("group_idx") or 0), len(EVENT_GROUPS) - 1)
+        ev["group"] = {"chat_id": EVENT_GROUPS[_gi][0], "label": EVENT_GROUPS[_gi][1],
+                       "seconds": int(pick.get("group_secs") or 30), "status": "idle", "idx": 0, "cur": None,
+                       "start_at": None, "answers": {}}
     eid = _event_uid(ev)
     while eid in EVENTS:   # ids are random; this is just a collision guard
         ev.pop("uid", None)
@@ -12170,6 +12451,14 @@ async def _event_publish(context, uid: int, au: dict):
     await _flush_sessions_if_changed()
     await backup_sessions_to_channel(context, force=True)
     await admin_log(context, "🚀 Event published", f"{html.escape(ev['name'])} — {UNIVERSITIES.get(year_university(au['year']), '')} {year_label(au['year'])} · {len(ev['questions'])} سؤال", uid)
+    if ev.get("group"):
+        return (
+            f"🚀 <b>{html.escape(ev['name'])}</b> جاهز — {len(ev['questions'])} سؤال هيتعملوا لايف في "
+            f"<b>{html.escape(ev['group']['label'])}</b> (⏱ {ev['group']['seconds']} ثانية للسؤال).\n"
+            "افتح /edit_event ← الـ Event ← <b>▶️ Start in group</b> (أو ⏰ حدد وقت البداية). "
+            "مفيش زرار بيظهر للطلبة في البوت — الـ Event كله في الجروب.\n"
+            "لما تخلص استخدم /event_end."
+        ), None
     return (
         f"🚀 <b>{html.escape(ev['name'])}</b> اتنشر — {len(ev['questions'])} سؤال"
         + (f" + ✍️ {_event_written_count(ev)} مكتوب" if _event_written_count(ev) else "") + ".\n"
@@ -12299,15 +12588,39 @@ async def _event_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data.startswith("evta_gm:"):
         gm = data.split(":", 1)[1]
-        if uid not in EVENT_PICK or gm not in ("live", "end", "timed"):
+        if uid not in EVENT_PICK or gm not in ("live", "end", "timed", "group"):
             await send("⚠️ الجلسة انتهت — ابدأ من /event_start تاني.")
             return
         EVENT_PICK[uid]["grading"] = gm
         EVENT_PICK[uid].pop("reveal_at", None)
+        if gm == "group":
+            await send("👥 <b>اختار الجروب اللي الـ Event هيتعمل فيه:</b>",
+                       InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"evta_gg:{i}")]
+                                             for i, (_cid, label) in enumerate(EVENT_GROUPS)]))
+            return
         if gm == "timed":
             AWAITING_EVENT_REVEAL[uid] = True
             await send(_EVENT_REVEAL_PROMPT)
             return
+        await _event_pick_step(context, uid, None, send)
+        return
+
+    if data.startswith("evta_gg:"):
+        gi = data.split(":", 1)[1]
+        if uid not in EVENT_PICK or not gi.isdigit() or int(gi) >= len(EVENT_GROUPS):
+            await send("⚠️ الجلسة انتهت — ابدأ من /event_start تاني.")
+            return
+        EVENT_PICK[uid]["group_idx"] = int(gi)
+        rows = [InlineKeyboardButton(f"{t}s", callback_data=f"evta_gt:{t}") for t in EVENT_GROUP_TIMER_CHOICES]
+        await send("⏱ <b>كل سؤال يفضل مفتوح قد إيه؟</b>", InlineKeyboardMarkup([rows[:3], rows[3:]]))
+        return
+
+    if data.startswith("evta_gt:"):
+        secs = data.split(":", 1)[1]
+        if uid not in EVENT_PICK or not secs.isdigit() or int(secs) not in EVENT_GROUP_TIMER_CHOICES:
+            await send("⚠️ الجلسة انتهت — ابدأ من /event_start تاني.")
+            return
+        EVENT_PICK[uid]["group_secs"] = int(secs)
         await _event_pick_step(context, uid, None, send)
         return
 
@@ -12389,6 +12702,8 @@ async def _event_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         for aid, au in list(EVENT_AUTHORING.items()):
             if au.get("eid") == eid:
                 EVENT_AUTHORING.pop(aid, None)
+        if (ev.get("group") or {}).get("status") == "running":
+            await _event_group_stop(context, ev, "⏹ الـ Event اتقفل.")   # a group event still in flight: close its poll + tell the group
         summary = _event_results_summary(ev)
         archived = bool(ev.get("live") and ev.get("results"))
         if archived:
@@ -12769,6 +13084,9 @@ async def _event_reveal(context, eid: str, ev: dict) -> int:
                 reply_markup=InlineKeyboardMarkup([rows]),
             )
             sent += 1
+            if len(ranked) <= LB_ANIM_REVEAL_MAX:
+                # each student's own climb into the board, queued so a big reveal can't flood Telegram
+                _spawn_lb_animation(context, uid, lambda u=uid: _lb_payload_event(u, ev, None))
         except Exception:
             pass   # blocked the bot, deactivated account, ... — skip
         await asyncio.sleep(0.05)
@@ -12808,6 +13126,8 @@ def _event_preview_view(eid: str, user_id: int, token: str | None = None):
     home = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")]])
     ev = EVENTS.get(eid)
     unavailable = ("⚠️ الـ Event ده خلص أو مش متاح ليك.", home)
+    if ev and ev.get("group"):
+        return ("👥 الـ Event ده بيتعمل لايف في الجروب — تابعه هناك.", home)
     if (not ev or get_year_class(user_id) != ev.get("year")
             or (token is not None and _event_uid(ev) != token)):
         return unavailable
@@ -12887,13 +13207,22 @@ async def _event_user_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         _text, _page, _pages = _event_leaderboard_text(ev, int(_pg) if _pg.isdigit() else 0, viewer=uid)
         _nav = _lb_nav_row(f"evtu_lb:{eid}", _page, _pages)
+        # ⏳ timed event, results out: the viewer can go straight from the board to retaking their mistakes
+        _rm_row = []
+        if _event_is_timed(ev) and ev.get("revealed") and ev.get("live") and not ev.get("ended"):
+            _wrong = set(((ev.get("results") or {}).get(str(uid)) or {}).get("wrong") or [])
+            if _wrong and any(q.get("id") in _wrong for q in (ev.get("questions") or [])):
+                _rm_row = [[InlineKeyboardButton("🔁 Retake mistakes", callback_data=f"evtu_rm:{eid}")]]
         await query.edit_message_text(
             _text, parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(([_nav] if _nav else []) + [
+            reply_markup=InlineKeyboardMarkup(([_nav] if _nav else []) + _rm_row + [
                 [InlineKeyboardButton("🔙 رجوع", callback_data=f"evtu_open:{eid}")],
                 [InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")],
             ]),
         )
+        return
+    if action in ("evtu_go", "evtu_link", "evtu_rm", "evtu_pr") and (EVENTS.get(eid) or {}).get("group"):
+        await query.edit_message_text("👥 الـ Event ده بيتعمل لايف في الجروب — تابعه هناك.", reply_markup=home)
         return
     if action == "evtu_link":
         ev = EVENTS.get(eid)
@@ -13842,7 +14171,15 @@ def _event_menu_view(eid: str, ev: dict):
     if not ev.get("live") and _event_has_items(ev):
         rows.append([InlineKeyboardButton("🚀 Publish", callback_data=f"evta_pubd:{eid}")])
     if _event_hidden(ev):
-        rows.append([InlineKeyboardButton("⏩ Reveal results now", callback_data=f"evta_rvl:{eid}")])
+        rows.append([InlineKeyboardButton("⏩ Reveal results now", callback_data=f"evta_rvl:{eid}"),
+                     InlineKeyboardButton("⏰ Change reveal time", callback_data=f"evta_rvt:{eid}")])
+    if ev.get("group") and ev.get("live"):
+        _gs = ev["group"].get("status")
+        if _gs == "running":
+            rows.append([InlineKeyboardButton("⏹ Stop", callback_data=f"evta_gsp:{eid}")])
+        else:
+            rows.append([InlineKeyboardButton("▶️ Start in group" if _gs == "idle" else "🔁 Run again", callback_data=f"evta_gst:{eid}"),
+                         InlineKeyboardButton("⏰ Schedule start", callback_data=f"evta_gsc:{eid}")])
     rows.append([InlineKeyboardButton("🔙 رجوع للـ Events", callback_data="evta_el")])
     text = (
         f"<b>{html.escape(ev['name'])}</b>\n"
@@ -13852,6 +14189,8 @@ def _event_menu_view(eid: str, ev: dict):
         + {"live": "\n⚡ التصحيح أول بأول", "end": "\n🏁 التصحيح في الآخر"}.get(ev.get("grading") or "live", "")
         + (f"\n⏳ النتيجة: {_event_reveal_text(ev.get('reveal_at'))}" + (" ✅ ظهرت" if ev.get("revealed") else "")
            if _event_is_timed(ev) else "")
+        + (f"\n👥 {html.escape(ev['group']['label'])} · ⏱ {ev['group']['seconds']}s للسؤال · {_event_group_status_text(ev)}"
+           if ev.get("group") else "")
     )
     return text, InlineKeyboardMarkup(rows)
 
@@ -13956,7 +14295,8 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "evta_el", "evta_ev", "evta_ql", "evta_qs", "evta_ed", "evta_edc", "evta_edp", "evta_rm",
         "evta_qd", "evta_qdok", "evta_ins", "evta_add", "evta_ren", "evta_dsc", "evta_srch", "evta_pubd",
         "evta_lb", "evta_purge", "evta_purgeok",
-        "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl",
+        "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl", "evta_rvt",
+        "evta_gst", "evta_gsp", "evta_gsc",
     }:
         return False
 
@@ -14148,6 +14488,42 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return True
 
+    if cmd in ("evta_gst", "evta_gsp", "evta_gsc"):   # 👥 group-hosted event controls
+        if not ev.get("group"):
+            await send("⚠️ الـ Event ده مش بتاع جروب.")
+            return True
+        if cmd == "evta_gst":
+            ok, msg = await _event_group_start(context, eid, ev)
+            if not ok:
+                await query.answer(msg[:190], show_alert=True)
+                return True   # nothing changed — don't re-edit the same screen
+        elif cmd == "evta_gsp":
+            if ev["group"].get("status") == "running":
+                await _event_group_stop(context, ev)
+        else:
+            AWAITING_EVENT_EDIT[uid] = {"kind": "groupstart", "eid": eid, "qid": None}
+            await send("⏰ ابعت وقت بداية الـ Event في الجروب (بتوقيت القاهرة)، مثلاً <code>21:30</code> أو <code>+30m</code> أو <code>2026-12-05 20:00</code>:",
+                       InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"evta_ev:{eid}")]]))
+            return True
+        text, markup = _event_menu_view(eid, ev)
+        await send(text, markup)
+        return True
+
+    if cmd == "evta_rvt":   # ⏰ change when a timed event's results (and leaderboard) open
+        if not _event_hidden(ev):
+            text, markup = _event_menu_view(eid, ev)
+            await send(text, markup)
+            return True
+        AWAITING_EVENT_EDIT[uid] = {"kind": "revealtime", "eid": eid, "qid": None}
+        await send(
+            f"⏰ وقت ظهور النتيجة الحالي: <b>{_event_reveal_text(ev.get('reveal_at'))}</b>\n\n"
+            "ابعت الوقت الجديد (بتوقيت القاهرة)، مثلاً:\n"
+            "<code>21:30</code> — النهاردة (أو بكرة لو عدّى)\n"
+            "<code>+3h</code> / <code>+45m</code> / <code>+2d</code> — بعد مدة\n"
+            "<code>2026-12-05 20:00</code> أو <code>5/12 20:00</code> — تاريخ محدد",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"evta_ev:{eid}")]]))
+        return True
+
     if cmd == "evta_lve":
         AWAITING_EVENT_EDIT[uid] = {"kind": "level", "eid": eid, "qid": None}
         cur = _event_min_level(ev)
@@ -14276,6 +14652,37 @@ async def _event_apply_text_edit(update: Update, context: ContextTypes.DEFAULT_T
             return
         ev["description"] = _entities_to_html(update.message.text, update.message.entities).strip()
         await _event_persist(context)
+        await back_to_event()
+        return
+
+    if kind == "groupstart":
+        ts = _parse_event_reveal_time(text)
+        if ts is None or not ev.get("group"):
+            AWAITING_EVENT_EDIT[uid] = ee
+            await reply("⚠️ مفهمتش الوقت (أو الوقت ده عدّى) — ابعته تاني، مثلاً <code>21:30</code> أو <code>+30m</code>.",
+                        parse_mode=ParseMode.HTML)
+            return
+        if ev["group"].get("status") != "running":
+            ev["group"]["status"], ev["group"]["start_at"] = "idle", ts
+            await _event_persist(context)
+            await reply(f"⏰ هيبدأ لايف في الجروب: <b>{_event_reveal_text(ts)}</b>", parse_mode=ParseMode.HTML)
+        await back_to_event()
+        return
+
+    if kind == "revealtime":
+        if not _event_hidden(ev):   # revealed (or changed to another mode) while the admin was typing
+            await back_to_event()
+            return
+        ts = _parse_event_reveal_time(text)
+        if ts is None:
+            AWAITING_EVENT_EDIT[uid] = ee
+            await reply("⚠️ مفهمتش الوقت (أو الوقت ده عدّى) — ابعته تاني، مثلاً <code>21:30</code> أو <code>+3h</code>.",
+                        parse_mode=ParseMode.HTML)
+            return
+        ev["reveal_at"] = ts
+        await _event_persist(context)
+        await reply(f"⏰ النتيجة هتظهر: <b>{_event_reveal_text(ts)}</b>", parse_mode=ParseMode.HTML)
+        await admin_log(context, "⏰ Event reveal time changed", f"{html.escape(ev['name'])} → {_event_reveal_text(ts)}", uid)
         await back_to_event()
         return
 
@@ -20290,7 +20697,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ── /quiz_list + /quiz_delete button flow (see the QB section) ──
-    if query.data.startswith(("qbyr:", "qbyr_root:", "qbmod:", "qbsub:", "qbdel:", "qbswp:")):
+    if query.data.startswith(("qbyr:", "qbyr_root:", "qbmod:", "qbsub:", "qbdel:", "qbswp:", "qbren:")):
         if not is_admin(update):
             await query.answer("🚫 للأدمن فقط", show_alert=True)
             return
@@ -25943,6 +26350,7 @@ async def _post_init(app):
         app.job_queue.run_repeating(_stats_flush_job, interval=60, first=60)
         app.job_queue.run_repeating(_scheduled_broadcast_job, interval=20, first=20)
         app.job_queue.run_repeating(_event_reveal_job, interval=20, first=25)   # ⏳ timed events: reveal when due
+        app.job_queue.run_repeating(_event_group_tick, interval=2, first=15)    # 👥 group-hosted events: next question / finish
         app.job_queue.run_repeating(_backup_trailing_job, interval=60, first=90)
         app.job_queue.run_repeating(_memory_trim_job, interval=300, first=180)
         app.job_queue.run_repeating(_prune_question_meta_job, interval=1800, first=600)
@@ -26609,6 +27017,8 @@ async def _poll_answer_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pa = update.poll_answer
     if not pa or not pa.user:
         return
+    if _event_group_record(pa):   # a vote on a group-hosted event poll: counted here, nothing else may touch it
+        raise ApplicationHandlerStop
     uid = pa.user.id
     if has_nickname(uid) and get_year_class(uid) in YEAR_CLASS_NUMBER:
         if not _has_bad_nickname(uid):
