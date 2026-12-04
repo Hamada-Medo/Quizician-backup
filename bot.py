@@ -2089,6 +2089,8 @@ async def _announce_events(context, chat_id: int, events: dict, settings_uid: in
     nickname any "{nick}" token in a name/quip resolves to — see
     _personalize_ach_text); defaults to chat_id itself. Level-ups are a
     separate, more significant event and always sent regardless."""
+    if chat_id < 0:
+        return   # level-ups and achievements are DMs only — never posted into a group / channel (group-hosted events included)
     if settings_uid is None:
         settings_uid = chat_id
     msgs = []
@@ -11479,15 +11481,18 @@ def _qb_lecture_view(year: str, mod_idx: int, subj_idx: int, mode: str, uid: int
         count = _add_lecture_item_count(v)
         if mode == "l":
             ren_cb = f"qbren:{year}:{mod_idx}:{subj_idx}:{i}"   # ✏️ rename this lecture
+            num_cb = f"qbnum:{year}:{mod_idx}:{subj_idx}:{i}"   # 🔢 change this lecture's number
             if len(lectures) > 1:   # tap one lecture, then another, to swap their order
                 rows.append([
                     InlineKeyboardButton(
                         f"{'👉 ' if key == picked else '🔀 '}{i + 1}. {status} Lecture {num}: {v['name']}"[:64],
                         callback_data=f"qbswp:{year}:{mod_idx}:{subj_idx}:{i}"),
                     InlineKeyboardButton("✏️", callback_data=ren_cb),
+                    InlineKeyboardButton("🔢", callback_data=num_cb),
                 ])
             else:
-                rows.append([InlineKeyboardButton(f"✏️ Rename: Lecture {num}: {v['name']}"[:64], callback_data=ren_cb)])
+                rows.append([InlineKeyboardButton(f"✏️ Rename: Lecture {num}: {v['name']}"[:64], callback_data=ren_cb),
+                             InlineKeyboardButton("🔢", callback_data=num_cb)])
         if mode == "d":
             rows.append([InlineKeyboardButton(
                 f"🗑 {status} Lecture {num}: {v['name']} ({count})"[:64],
@@ -11527,7 +11532,7 @@ async def _qb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, query
         return
 
     # every other callback carries a year: validate + scope-check it once
-    year = parts[2] if cmd not in ("qbdel", "qbswp", "qbren") else parts[1]
+    year = parts[2] if cmd not in ("qbdel", "qbswp", "qbren", "qbnum") else parts[1]
     if year not in YEARS or not year_channel_id(year):
         await send("⚠️ السنة دي مش متاحة دلوقتي.")
         return
@@ -11569,6 +11574,18 @@ async def _qb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, query
             QB_RENAME_PENDING[uid] = {"year": year, "key": key, "back": back, "at": time.time()}
             text = (f"✏️ <b>Rename lecture</b>\n\nالاسم الحالي: <b>{html.escape(str(lecture['name']))}</b>\n\n"
                     "ابعت الاسم الجديد في رسالة واحدة (من غير رقم المحاضرة — بيتضاف لوحده).")
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data=back)]])
+        elif cmd == "qbnum":
+            mod_idx, subj_idx, lec_idx = int(parts[2]), int(parts[3]), int(parts[4])
+            modules = ready_modules(year)
+            subjects = ready_subjects(year, modules[mod_idx])
+            key, lecture = _qb_lectures(year, modules[mod_idx], subjects[subj_idx])[lec_idx]
+            back = f"qbsub:l:{year}:{mod_idx}:{subj_idx}"
+            QB_RENAME_PENDING[uid] = {"year": year, "key": key, "back": back, "at": time.time(), "kind": "number"}
+            text = (f"🔢 <b>Change lecture number</b>\n\n{html.escape(str(lecture['name']))}\n"
+                    f"الرقم الحالي: <b>{html.escape(str(lecture.get('lecture_number') or '—'))}</b>\n\n"
+                    "ابعت الرقم الجديد (أرقام بس، مثلاً <code>5</code>). ترتيب المحاضرة في القايمة مش بيتغير — "
+                    "لو عايز تغيّر الترتيب استخدم 🔀.")
             markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data=back)]])
         elif cmd == "qbdel":
             mod_idx, subj_idx, lec_idx = int(parts[2]), int(parts[3]), int(parts[4])
@@ -11911,7 +11928,11 @@ EVENT_GROUPS = [
     (-1003887304129, "جروب الرجاله"),
 ]
 EVENT_GROUP_TIMER_CHOICES = (15, 20, 30, 45, 60, 90)
-EVENT_GROUP_GAP_SECONDS = 4        # pause between a question closing and the next one going out
+EVENT_GROUP_GAP_SECONDS = 1        # pause between a question closing and the next one going out
+EVENT_GROUP_READY_EDIT_SECONDS = 1.0   # the LET'S GO (N) counter is refreshed at most this often
+# After the admin's ✅ Confirm start: (seconds after confirming, text) — each edits the SAME message into the next.
+EVENT_GROUP_COUNTDOWN = [(0, "5️⃣"), (1, "4️⃣"), (2, "3️⃣"), (3, "2️⃣"), (4, "1️⃣"), (5, "And so..."), (7, "IT BEGINS.")]
+EVENT_GROUP_COUNTDOWN_END = 9      # "IT BEGINS." stays 2 s, then the first question goes out
 EVENT_GROUP_TOP_ROWS = 10          # rows of the final leaderboard posted in the group
 GROUP_EVENT_POLLS: dict = {}       # poll_id -> {"eid","qid"} for the polls in flight (rebuilt from ev["group"]["cur"] after a restart)
 _EVENT_GROUP_BUSY: set = set()     # event ids whose step is running right now (the tick never overlaps itself)
@@ -11919,6 +11940,10 @@ _EVENT_GROUP_BUSY: set = set()     # event ids whose step is running right now (
 def _event_group_status_text(ev: dict) -> str:
     g = ev.get("group") or {}
     st = g.get("status")
+    if st == "running" and g.get("phase") == "ready":
+        return f"🔔 ARE YOU READY اتبعتت — {len(((g.get('ready') or {}).get('uids')) or [])} جاهز · استنى تأكيدك"
+    if st == "running" and g.get("phase") == "countdown":
+        return "⏳ العد التنازلي…"
     if st == "running":
         total = int(g.get("total") or len(ev.get("questions") or []) or 1)
         n = (int(g["cur"]["idx"]) + 1) if g.get("cur") else min(int(g.get("idx") or 0) + 1, total)
@@ -11993,12 +12018,105 @@ def _event_group_record(pa) -> bool:
         a["ans"][key] = [opts[0], round(elapsed, 2)]
     return True
 
-async def _event_group_notify_creator(context, ev: dict, text: str) -> None:
+async def _event_group_notify_creator(context, ev: dict, text: str, markup=None) -> None:
     try:
         if ev.get("created_by"):
-            await context.bot.send_message(chat_id=ev["created_by"], text=text, parse_mode=ParseMode.HTML)
+            await context.bot.send_message(chat_id=ev["created_by"], text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
     except Exception:
         pass
+
+def _event_group_ready_text(ev: dict) -> str:
+    """(event description)  ·  QUIZZY_READY_ART + ARE YOU READY?!  — the button goes under it."""
+    desc = ev.get("description") or f"<b>{html.escape(ev['name'])}</b>"   # description is stored as Telegram-HTML
+    return f"{desc}\n\n{quizzy_block(QUIZZY_READY_ART, 'ARE YOU READY?!')}"
+
+def _event_group_ready_markup(eid: str, n: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[_event_green_button(f"LET'S GO ({n})", f"evgrd:{eid}")]])
+
+# What LET'S GO says (a toast, only the tapper sees it) on that person's 1st, 2nd, … 8th tap; after that: silence.
+EVENT_GROUP_READY_TOASTS = [
+    "يلا بينا !",
+    "أيوا أنت ضغط مره ❤️",
+    "خلاص يضكتور هي مرة",
+    "...",
+    "لا حول ولا قوة الا بالله",
+    "جايب النشاط ده كله منين؟!",
+    "خلاص أضغط براحتك",
+    "مش هرد عليك 😂😂",
+]
+
+async def _event_group_ready_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """LET'S GO (N) — anyone in the group can tap it, registered or not (so it runs before every gate)."""
+    q = update.callback_query
+    eid = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    ev = EVENTS.get(eid) or {}
+    g = ev.get("group") or {}
+    r = g.get("ready") if g.get("phase") == "ready" else None
+    if not r or q.message is None or q.message.message_id != r.get("msg_id"):
+        await q.answer("⏰ الـ Event ده بدأ بالفعل.")
+        raise ApplicationHandlerStop
+    uid = q.from_user.id
+    if uid not in r["uids"]:
+        r["uids"].append(uid)   # the first tap counts; later taps never change N
+        r["dirty"] = True
+    clicks = r.setdefault("clicks", {})
+    k = min(int(clicks.get(str(uid), 0)) + 1, len(EVENT_GROUP_READY_TOASTS) + 1)
+    clicks[str(uid)] = k
+    # a toast (never a popup / chat message) — only the person who tapped sees it; after the last line: nothing at all
+    await q.answer(EVENT_GROUP_READY_TOASTS[k - 1] if k <= len(EVENT_GROUP_READY_TOASTS) else None)
+    raise ApplicationHandlerStop
+
+async def _event_group_ready_step(context, eid: str, ev: dict, now: float) -> None:
+    """Waiting for the admin's ✅ Confirm start: only keeps the LET'S GO (N) counter fresh (≤ once a second)."""
+    g = ev["group"]
+    r = g.get("ready") or {}
+    if r.get("dirty") and now - float(r.get("edited_at") or 0) >= EVENT_GROUP_READY_EDIT_SECONDS:
+        r["dirty"], r["edited_at"] = False, now
+        try:
+            await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r.get("msg_id"),
+                                                        reply_markup=_event_group_ready_markup(eid, len(r.get("uids") or [])))
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                print(f"GROUP EVENT: counter edit failed: {e}")
+
+async def _event_group_confirm(context, eid: str, ev: dict) -> tuple:
+    """✅ Confirm start (admin): the countdown begins. (ok, message)."""
+    g = ev.get("group")
+    if not g or g.get("status") != "running" or g.get("phase") != "ready":
+        return False, "مفيش ARE YOU READY مفتوحة دلوقتي — دوس ▶️ Start الأول."
+    r = g.get("ready") or {}
+    n = len(r.get("uids") or [])
+    try:   # the ready message keeps its final count; later taps get "already started"
+        await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r.get("msg_id"),
+                                                    reply_markup=_event_group_ready_markup(eid, n))
+    except Exception:
+        pass
+    try:
+        m = await context.bot.send_message(chat_id=g["chat_id"], text=EVENT_GROUP_COUNTDOWN[0][1])
+    except Exception as e:
+        return False, f"معرفتش أبعت للجروب: {e}"
+    g["phase"], g["ready"] = "countdown", None
+    g["cd"] = {"msg_id": m.message_id, "t0": time.time(), "stage": 0, "players": n}
+    await _event_persist_safe(context)
+    return True, "اتأكد"
+
+async def _event_group_countdown_step(context, eid: str, ev: dict, now: float) -> None:
+    """5️⃣ 4️⃣ 3️⃣ 2️⃣ 1️⃣ → "And so..." → "IT BEGINS." (each edited into the next), then the first question."""
+    g = ev["group"]
+    cd = g.get("cd") or {}
+    elapsed = now - float(cd.get("t0") or now)
+    if elapsed >= EVENT_GROUP_COUNTDOWN_END:
+        g["phase"], g["cd"], g["next_at"] = None, None, now   # the first question goes out in this same step
+        await _event_persist_safe(context)
+        return
+    stage = max(i for i, (at, _t) in enumerate(EVENT_GROUP_COUNTDOWN) if elapsed >= at)
+    if stage != cd.get("stage"):
+        cd["stage"] = stage
+        try:
+            await context.bot.edit_message_text(chat_id=g["chat_id"], message_id=cd["msg_id"],
+                                                text=EVENT_GROUP_COUNTDOWN[stage][1])
+        except Exception as e:
+            print(f"GROUP EVENT: countdown edit failed: {e}")
 
 async def _event_group_start(context, eid: str, ev: dict) -> tuple:
     """Starts (or restarts) the run: fresh answers, first question after a short pause. (ok, message)."""
@@ -12011,18 +12129,16 @@ async def _event_group_start(context, eid: str, ev: dict) -> tuple:
         return False, "مفيش أسئلة في الـ Event."
     if g.get("status") == "running":
         return False, "الـ Event شغال بالفعل."
-    g.update({"status": "running", "idx": 0, "cur": None, "answers": {}, "total": len(ev["questions"]),
-              "next_at": time.time() + EVENT_GROUP_GAP_SECONDS + 3, "start_at": None, "fails": 0, "last_case_group": None})
+    g.update({"status": "running", "phase": "ready", "idx": 0, "cur": None, "answers": {}, "total": len(ev["questions"]),
+              "next_at": 0, "start_at": None, "fails": 0, "last_case_group": None, "cd": None})
     try:
-        await context.bot.send_message(
-            chat_id=g["chat_id"], parse_mode=ParseMode.HTML,
-            text=(f"🎬 <b>{html.escape(ev['name'])}</b>\n\n"
-                  f"📝 {g['total']} سؤال — كل سؤال ⏱ <b>{g['seconds']} ثانية</b>، والتالي بيجي لوحده بعد ما الوقت يخلص.\n"
-                  "جاهزين؟ الأول بعد ثواني… 🔥"))
+        m = await context.bot.send_message(chat_id=g["chat_id"], text=_event_group_ready_text(ev), parse_mode=ParseMode.HTML,
+                                           reply_markup=_event_group_ready_markup(eid, 0))
     except Exception as e:
-        g["status"] = "stopped"
+        g["status"], g["phase"] = "stopped", None
         await _event_persist_safe(context)
         return False, f"معرفتش أبعت للجروب (البوت لازم يكون موجود وعنده صلاحية الإرسال): {e}"
+    g["ready"] = {"msg_id": m.message_id, "uids": [], "dirty": False, "edited_at": 0}
     await _event_persist_safe(context)
     await admin_log(context, "👥 Group event started", f"{html.escape(ev['name'])} → {html.escape(g.get('label') or '')}", ev.get("created_by") or 0)
     return True, "اتبدأ"
@@ -12038,6 +12154,13 @@ async def _event_group_stop(context, ev: dict, note: str = "⏹ الـ Event ا�
             pass
     g["cur"] = None
     g["status"] = "stopped"
+    r = g.get("ready")
+    if g.get("phase") == "ready" and r:
+        try:
+            await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r["msg_id"], reply_markup=None)
+        except Exception:
+            pass
+    g["phase"], g["ready"], g["cd"] = None, None, None
     try:
         await context.bot.send_message(chat_id=g["chat_id"], text=note)
     except Exception:
@@ -12111,15 +12234,24 @@ async def _event_group_step(context, eid: str, ev: dict, now: float) -> None:
     if ev.get("ended") or not ev.get("live"):
         await _event_group_stop(context, ev, "⏹ الـ Event اتقفل.")
         return
+    if g.get("phase") == "ready":
+        await _event_group_ready_step(context, eid, ev, now)
+        return
+    if g.get("phase") == "countdown":
+        await _event_group_countdown_step(context, eid, ev, now)
+        if g.get("phase") == "countdown":
+            return
     cur = g.get("cur")
     if cur:
         GROUP_EVENT_POLLS.setdefault(cur["poll_id"], {"eid": eid, "qid": cur["qid"]})   # rebuilt after a restart
-        if now < float(cur["ends_at"]) + 1.0:
+        if now < float(cur["ends_at"]):
             return
-        GROUP_EVENT_POLLS.pop(cur["poll_id"], None)   # the poll closed itself; the next question comes after a pause
-        g["cur"], g["idx"], g["next_at"] = None, int(cur["idx"]) + 1, now + EVENT_GROUP_GAP_SECONDS
-        await _event_persist_safe(context)
-        return
+        GROUP_EVENT_POLLS.pop(cur["poll_id"], None)   # the poll closed itself (open_period)
+        # the next question goes out EVENT_GROUP_GAP_SECONDS after this one CLOSED (not after the tick noticed)
+        g["cur"], g["idx"], g["next_at"] = None, int(cur["idx"]) + 1, float(cur["ends_at"]) + EVENT_GROUP_GAP_SECONDS
+        if now < g["next_at"]:
+            await _event_persist_safe(context)
+            return
     if now < float(g.get("next_at") or 0):
         return
     if int(g.get("idx") or 0) >= len(ev.get("questions") or []):
@@ -12144,6 +12276,11 @@ async def _event_group_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
                 if not ok:
                     g["start_at"] = None
                     await _event_group_notify_creator(context, ev, f"⚠️ الـ Event المجدول <b>{html.escape(ev['name'])}</b> ماابتدأش: {html.escape(msg)}")
+                else:
+                    await _event_group_notify_creator(
+                        context, ev, f"🔔 ARE YOU READY اتبعتت في الجروب لـ <b>{html.escape(ev['name'])}</b>.\nدوس ✅ لما تحب تبدأ.",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm start", callback_data=f"evta_gcf:{eid}"),
+                                               InlineKeyboardButton("❌ Cancel", callback_data=f"evta_gsp:{eid}")]]))
             else:
                 await _event_group_step(context, eid, ev, now)
         except Exception as e:
@@ -14175,7 +14312,11 @@ def _event_menu_view(eid: str, ev: dict):
                      InlineKeyboardButton("⏰ Change reveal time", callback_data=f"evta_rvt:{eid}")])
     if ev.get("group") and ev.get("live"):
         _gs = ev["group"].get("status")
-        if _gs == "running":
+        if _gs == "running" and ev["group"].get("phase") == "ready":
+            rows.append([InlineKeyboardButton("✅ Confirm start", callback_data=f"evta_gcf:{eid}"),
+                         InlineKeyboardButton("❌ Cancel", callback_data=f"evta_gsp:{eid}")])
+            rows.append([InlineKeyboardButton("🔄 Refresh count", callback_data=f"evta_ev:{eid}")])
+        elif _gs == "running":
             rows.append([InlineKeyboardButton("⏹ Stop", callback_data=f"evta_gsp:{eid}")])
         else:
             rows.append([InlineKeyboardButton("▶️ Start in group" if _gs == "idle" else "🔁 Run again", callback_data=f"evta_gst:{eid}"),
@@ -14296,7 +14437,7 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "evta_qd", "evta_qdok", "evta_ins", "evta_add", "evta_ren", "evta_dsc", "evta_srch", "evta_pubd",
         "evta_lb", "evta_purge", "evta_purgeok",
         "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl", "evta_rvt",
-        "evta_gst", "evta_gsp", "evta_gsc",
+        "evta_gst", "evta_gsp", "evta_gsc", "evta_gcf",
     }:
         return False
 
@@ -14488,7 +14629,7 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return True
 
-    if cmd in ("evta_gst", "evta_gsp", "evta_gsc"):   # 👥 group-hosted event controls
+    if cmd in ("evta_gst", "evta_gsp", "evta_gsc", "evta_gcf"):   # 👥 group-hosted event controls
         if not ev.get("group"):
             await send("⚠️ الـ Event ده مش بتاع جروب.")
             return True
@@ -14497,6 +14638,11 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             if not ok:
                 await query.answer(msg[:190], show_alert=True)
                 return True   # nothing changed — don't re-edit the same screen
+        elif cmd == "evta_gcf":
+            ok, msg = await _event_group_confirm(context, eid, ev)
+            if not ok:
+                await query.answer(msg[:190], show_alert=True)
+                return True
         elif cmd == "evta_gsp":
             if ev["group"].get("status") == "running":
                 await _event_group_stop(context, ev)
@@ -16281,6 +16427,21 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if _ren_entry is None:
             await update.message.reply_text("⚠️ المحاضرة دي مش موجودة دلوقتي.")
+            return
+        if _ren.get("kind") == "number":   # 🔢 lecture number (the "Lecture N" label)
+            new_num = new_name.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            if not new_num.isdigit() or not 0 < int(new_num) <= 999:
+                QB_RENAME_PENDING[real_uid] = {**_ren, "at": time.time()}
+                await update.message.reply_text("⚠️ الرقم لازم يبقى من 1 لـ 999 (أرقام بس) — جرّب تاني.")
+                return
+            old_num = str(_ren_entry.get("lecture_number") or "—")
+            _ren_entry["lecture_number"] = str(int(new_num))   # label only: order, id and quick link stay as they are
+            await save_quiz_index(_ren["year"])
+            await backup_quiz_to_channel(context, _ren["year"])
+            await update.message.reply_text(
+                f"✅ رقم المحاضرة اتغير: <s>{html.escape(old_num)}</s> ➜ <b>{int(new_num)}</b>\n"
+                f"{html.escape(str(_ren_entry.get('name')))}", parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع للمحاضرات", callback_data=_ren["back"])]]))
             return
         if not new_name or len(new_name) > QB_RENAME_MAX_CHARS:
             QB_RENAME_PENDING[real_uid] = {**_ren, "at": time.time()}
@@ -20697,7 +20858,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ── /quiz_list + /quiz_delete button flow (see the QB section) ──
-    if query.data.startswith(("qbyr:", "qbyr_root:", "qbmod:", "qbsub:", "qbdel:", "qbswp:", "qbren:")):
+    if query.data.startswith(("qbyr:", "qbyr_root:", "qbmod:", "qbsub:", "qbdel:", "qbswp:", "qbren:", "qbnum:")):
         if not is_admin(update):
             await query.answer("🚫 للأدمن فقط", show_alert=True)
             return
@@ -26350,7 +26511,7 @@ async def _post_init(app):
         app.job_queue.run_repeating(_stats_flush_job, interval=60, first=60)
         app.job_queue.run_repeating(_scheduled_broadcast_job, interval=20, first=20)
         app.job_queue.run_repeating(_event_reveal_job, interval=20, first=25)   # ⏳ timed events: reveal when due
-        app.job_queue.run_repeating(_event_group_tick, interval=2, first=15)    # 👥 group-hosted events: next question / finish
+        app.job_queue.run_repeating(_event_group_tick, interval=0.5, first=15)    # 👥 group-hosted events: next question / finish
         app.job_queue.run_repeating(_backup_trailing_job, interval=60, first=90)
         app.job_queue.run_repeating(_memory_trim_job, interval=300, first=180)
         app.job_queue.run_repeating(_prune_question_meta_job, interval=1800, first=600)
@@ -27095,6 +27256,7 @@ app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 app.add_handler(CommandHandler("quiz",            quiz_lectures_cmd))
 app.add_handler(CommandHandler("daily_module",     daily_module_cmd))
 app.add_handler(CommandHandler("previewboard",     previewboard_cmd))
+app.add_handler(CallbackQueryHandler(_event_group_ready_cb, pattern=r"^evgrd:"), group=-6)   # LET'S GO: anyone in the group, before every gate
 app.add_handler(CommandHandler("time",             time_cmd))
 app.add_handler(CommandHandler("quiz_list",       quiz_list_cmd))
 app.add_handler(CommandHandler("quiz_delete",     quiz_delete_cmd))
