@@ -4786,6 +4786,121 @@ def _lb_payload_event(user_id: int, ev: dict, prev_pos: int | None) -> dict | No
 _PREVIEW_NAMES = ["Dr X", "Svetlana Anastasia", "Max", "Noo", "Noso", "Layla", "Omar", "Mariam", "Zeyad", "Hana",
                   "Karim", "Salma", "Youssef", "Nour", "Adam", "Farah", "Tarek", "Dina", "Ali", "Rana"]
 
+# ── /reply <ID> — the bot answers a message in one of the event groups (Creator) ─────────────────────────
+# Two ways (both keep the formatting exactly):
+#   • REPLY to your draft (any message you sent the bot: text with bold/quote/links, photo + caption …) with
+#       /reply 12345        → the draft is COPIED into the group as a reply to message 12345 (copy_message)
+#   • or write it inline:   /reply 12345 your *formatted* text   → the text after the ID is sent with its
+#       formatting entities shifted back into place
+# <ID> is the message id in the group, or the message's link (t.me/c/…/ID — that also tells which group).
+# The bot then asks which group (one button each) — the same ids can exist in both — and posts it.
+REPLY_DRAFTS: dict = {}   # token -> {"uid","mode": "copy"|"text","target","src","text","entities","gi"}
+_reply_seq = 0
+_REPLY_CMD_RE = re.compile(r"^/reply(?:@\w+)?\s+(\S+)[ \t]*(.*)$", re.S)
+_REPLY_LINK_RE = re.compile(r"t\.me/c/(\d+)/(?:\d+/)?(\d+)")
+
+def _u16len(t: str) -> int:
+    return len(t.encode("utf-16-le")) // 2   # Telegram entity offsets/lengths count UTF-16 code units
+
+def _reply_parse_target(arg: str) -> tuple:
+    """(group index or None, message id or None) from '12345' or a t.me/c/<chat>/<id> link."""
+    arg = (arg or "").strip()
+    if arg.isdigit():
+        return None, int(arg)
+    m = _REPLY_LINK_RE.search(arg)
+    if m:
+        gi = next((i for i, (cid, _l) in enumerate(EVENT_GROUPS) if cid == int("-100" + m.group(1))), None)
+        return gi, int(m.group(2))
+    return None, None
+
+def _reply_shift_entities(entities, shift: int, text: str) -> list | None:
+    """Entities of the whole '/reply <ID> text' message moved so they fit `text` (what follows the ID). The command's
+    own entity, and anything that began inside the prefix, is dropped; the rest keeps type/url/language/custom emoji."""
+    out, total = [], _u16len(text)
+    for e in entities or []:
+        if e.type == "bot_command":
+            continue
+        off = e.offset - shift
+        if off < 0 or off >= total:
+            continue
+        out.append(MessageEntity(type=e.type, offset=off, length=min(e.length, total - off), url=e.url, user=e.user,
+                                 language=e.language, custom_emoji_id=getattr(e, "custom_emoji_id", None)))
+    return out or None
+
+async def reply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not is_creator(update):
+        await msg.reply_text(MSG_ADMIN_ONLY)
+        return
+    if update.effective_chat.type != "private":
+        return
+    usage = ("↩️ <b>/reply</b> — البوت يرد على رسالة في الجروب.\n\n"
+             "1) اكتب الرد في رسالة للبوت (بالتنسيق اللي عايزه)، وبعدين اعمل Reply عليها بـ <code>/reply 12345</code>\n"
+             "2) أو اكتبه في سطر واحد: <code>/reply 12345 النص هنا</code>\n\n"
+             "12345 = رقم الرسالة في الجروب (أو لينكها). بعدها هتختار الجروب.")
+    m = _REPLY_CMD_RE.match(msg.text or "")
+    gi, target = _reply_parse_target(m.group(1)) if m else (None, None)
+    if target is None:
+        await msg.reply_text(usage, parse_mode=ParseMode.HTML)
+        return
+    draft, rest = msg.reply_to_message, m.group(2).rstrip()
+    if draft is not None:
+        d = {"mode": "copy", "src": draft.message_id}
+    elif rest:
+        d = {"mode": "text", "text": rest, "entities": _reply_shift_entities(msg.entities, m.start(2), rest)}
+    else:
+        await msg.reply_text(usage, parse_mode=ParseMode.HTML)
+        return
+    global _reply_seq
+    _reply_seq += 1
+    d.update({"uid": update.effective_user.id, "target": target, "gi": gi})
+    REPLY_DRAFTS[_reply_seq] = d
+    for old in sorted(REPLY_DRAFTS)[:-30]:
+        REPLY_DRAFTS.pop(old, None)
+    if gi is not None:
+        buttons = [[InlineKeyboardButton(f"✅ ابعت في {EVENT_GROUPS[gi][1]}", callback_data=f"rpl:{_reply_seq}:{gi}")]]
+    else:
+        buttons = [[InlineKeyboardButton(label, callback_data=f"rpl:{_reply_seq}:{i}")] for i, (_c, label) in enumerate(EVENT_GROUPS)]
+    buttons.append([InlineKeyboardButton("❌ Cancel", callback_data=f"rpl:{_reply_seq}:x")])
+    await msg.reply_text(f"↩️ هرد على الرسالة <b>#{target}</b> — اختار الجروب:", parse_mode=ParseMode.HTML,
+                         reply_markup=InlineKeyboardMarkup(buttons))
+
+async def reply_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID and q.from_user.id not in SUPERADMIN_IDS:
+        await q.answer("Creator only.", show_alert=True)
+        raise ApplicationHandlerStop
+    parts = (q.data or "").split(":")
+    d = REPLY_DRAFTS.get(int(parts[1])) if len(parts) == 3 and parts[1].isdigit() else None
+    if not d or d["uid"] != q.from_user.id:
+        await q.answer()
+        await q.edit_message_text("⚠️ الزرار ده خلص — ابعت /reply تاني.")
+        raise ApplicationHandlerStop
+    if parts[2] == "x" or not parts[2].isdigit() or int(parts[2]) >= len(EVENT_GROUPS):
+        REPLY_DRAFTS.pop(int(parts[1]), None)
+        await q.answer()
+        await q.edit_message_text("❌ اتلغى.")
+        raise ApplicationHandlerStop
+    chat, label = EVENT_GROUPS[int(parts[2])]
+    await q.answer("📤 …")
+    try:
+        if d["mode"] == "copy":
+            sent = await context.bot.copy_message(chat_id=chat, from_chat_id=d["uid"], message_id=d["src"],
+                                                  reply_to_message_id=d["target"])
+        else:
+            sent = await context.bot.send_message(chat_id=chat, text=d["text"], entities=d["entities"],
+                                                  reply_to_message_id=d["target"])
+    except Exception as e:   # wrong ID / deleted message / no rights — keep the draft so another group can be tried
+        await q.edit_message_text(f"❌ معرفتش أرد في {html.escape(label)}: {html.escape(str(e))}", parse_mode=ParseMode.HTML,
+                                  reply_markup=q.message.reply_markup)
+        raise ApplicationHandlerStop
+    REPLY_DRAFTS.pop(int(parts[1]), None)
+    await q.edit_message_text(
+        f"✅ اتبعت رد على <b>#{d['target']}</b> في {html.escape(label)}\n"
+        f"https://t.me/c/{str(chat)[4:]}/{sent.message_id}", parse_mode=ParseMode.HTML)
+    await admin_log(context, "↩️ /reply", f"{html.escape(label)} → #{d['target']}", q.from_user.id)
+    raise ApplicationHandlerStop
+
 async def previewboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/previewboard [rank] — plays the leaderboard entry animation on a fake 20-person board with YOU entering
     at `rank` (default 9). Same code path as the real thing, so what you see is what students get."""
@@ -27256,6 +27371,8 @@ app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 app.add_handler(CommandHandler("quiz",            quiz_lectures_cmd))
 app.add_handler(CommandHandler("daily_module",     daily_module_cmd))
 app.add_handler(CommandHandler("previewboard",     previewboard_cmd))
+app.add_handler(CommandHandler("reply",            reply_cmd))
+app.add_handler(CallbackQueryHandler(reply_cb, pattern=r"^rpl:"), group=-1)
 app.add_handler(CallbackQueryHandler(_event_group_ready_cb, pattern=r"^evgrd:"), group=-6)   # LET'S GO: anyone in the group, before every gate
 app.add_handler(CommandHandler("time",             time_cmd))
 app.add_handler(CommandHandler("quiz_list",       quiz_list_cmd))
