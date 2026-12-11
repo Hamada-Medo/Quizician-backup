@@ -8628,11 +8628,45 @@ def split_question_for_telegram(question: str):
         overflow = overflow[:TELEGRAM_DESC_LIMIT - 1] + "…"
     return main, overflow
 
+# ── strip the question numbers that are already typed inside the question text ──
+# Questions often arrive as "1) What is…", "13. …", "1- …", "(1) …", "Q1: …", "١) …" — and the bot adds its own
+# "N) " (and events can stack several). Every question the bot delivers is cleaned first, so only the bot's own number stays.
+_NUM_D = "0-9٠-٩۰-۹"
+_NUM_TO_ASCII = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_NUM_JUNK = "\\s\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069\\ufeff"
+_LEAD_NUM_RE = re.compile(
+    rf"^[{_NUM_JUNK}]*(?:"
+    rf"[(\[{{<][{_NUM_JUNK}]*(?:q(?:uestion)?\.?|س(?:ؤال)?\.?|السؤال)?[{_NUM_JUNK}]*[{_NUM_D}]{{1,3}}(?:[{_NUM_JUNK}]*/[{_NUM_JUNK}]*[{_NUM_D}]{{1,3}})?[{_NUM_JUNK}]*[)\]}}>]"      # (1)  [1]  (Q1)  (1/20)
+    rf"|(?:q(?:uestion)?|السؤال|سؤال|س|#)[{_NUM_JUNK}]*\.?[{_NUM_JUNK}]*[{_NUM_D}]{{1,3}}(?:[{_NUM_JUNK}]*/[{_NUM_JUNK}]*[{_NUM_D}]{{1,3}})?[.:\-–—،)\]]*"                   # Q1  Q.1:  Question 5)  س1  #1
+    rf"|[{_NUM_D}]{{1,3}}(?:[{_NUM_JUNK}]*/[{_NUM_JUNK}]*[{_NUM_D}]{{1,3}})?(?:[.\-–—:،]*[)\]]+[.\-–—:،]*|[.\-–—:،]+(?=[{_NUM_JUNK}]))"                                                         # 1)  13)  1.  1-  1:  1.)  1/20)
+    rf"|[{_NUM_D}]{{1,3}}[{_NUM_JUNK}]+[\-–—](?=[{_NUM_JUNK}]+(?:(?-i:[A-Z])|[\u0600-\u06FF]))"                                                                                         # "1 - Which…" (only before a capital / Arabic letter)
+    rf")(?:[{_NUM_JUNK}]+|(?<=[)\]}}>]))",
+    re.IGNORECASE)
+
+def _strip_leading_numbering(text: str) -> str:
+    """Removes leading question numbers (also repeated ones: '1) 1) Q3. text') from a question's text."""
+    if not text:
+        return text
+    cleaned = text
+    for _ in range(8):
+        m = _LEAD_NUM_RE.match(cleaned)
+        if not m or m.end() == 0:
+            break
+        first = re.search(rf"[{_NUM_D}]{{1,3}}", m.group(0))
+        if first and 38 <= int(first.group(0).translate(_NUM_TO_ASCII)) <= 48:
+            break                        # 38-48 are never removed: they may be a year / batch number (e.g. 44), not a question number
+        rest = cleaned[m.end():]
+        if len(rest.strip()) < 3:        # never reduce a question to nothing
+            break
+        cleaned = rest
+    return cleaned
+
 def _prefixed_question(question: str, prefix: str) -> str:
     """Prepends prefix to a question, truncating the question itself
     (never the prefix) if the combination would exceed Telegram's poll
     question limit — shared by _numbered_question (quiz sequence
     numbers) and the spaced-repetition re-ask's '🔁 Review:' tag."""
+    question = _strip_leading_numbering(question)   # a number typed inside the text would double up with ours
     if len(prefix) + len(question) <= TELEGRAM_Q_LIMIT:
         return prefix + question
     return prefix + question[:TELEGRAM_Q_LIMIT - len(prefix) - 1].rstrip() + "…"
@@ -8805,6 +8839,8 @@ async def deliver_quiz(
     This is the ONLY place that builds/sends quiz polls, so forwarded
     polls, typed MCQs, and image-paired MCQs all share one code path.
     """
+    _orig_question = question                          # bookmark / report keys keep using the original text
+    question = _strip_leading_numbering(question)      # forwarded or typed quizzes: no stray "1)" in front
     labeled_options = [
         f"{string.ascii_uppercase[i]}) {opt}" for i, opt in enumerate(raw_options)
     ]
@@ -8817,9 +8853,9 @@ async def deliver_quiz(
     timer_seconds = get_question_timer_seconds(chat_id)
     open_period   = timer_seconds if timer_seconds else None
     metadata = dict(question_meta or {})
-    metadata.setdefault("question", question)
+    metadata.setdefault("question", _orig_question)
     metadata.setdefault("options", list(raw_options or []))
-    qkey = question_key or _question_content_key(question, raw_options, prefix="quiz")
+    qkey = question_key or _question_content_key(_orig_question, raw_options, prefix="quiz")
 
     if fits:
         main_q, desc_overflow = split_question_for_telegram(question)
@@ -12860,7 +12896,7 @@ EVENT_GROUPS = [
 ]
 EVENT_GROUP_TIMER_CHOICES = (15, 20, 30, 45, 60, 90)
 EVENT_GROUP_GAP_SECONDS = 1        # pause between a question closing and the next one going out
-EVENT_GROUP_READY_EDIT_SECONDS = 1.0   # the LET'S GO (N) counter is refreshed at most this often
+EVENT_GROUP_READY_EDIT_SECONDS = 3.0   # the LET'S GO (N) counter is refreshed at most this often (3 s = the group's 20 edits/minute budget, so the countdown keeps its edits)
 # After the admin's ✅ Confirm start: (seconds after confirming, text) — each edits the SAME message into the next.
 EVENT_GROUP_COUNTDOWN = [(0, "5️⃣"), (1, "4️⃣"), (2, "3️⃣"), (3, "2️⃣"), (4, "1️⃣"), (5, "And so..."), (7, "IT BEGINS.")]
 EVENT_GROUP_COUNTDOWN_END = 9      # "IT BEGINS." stays 2 s, then the first question goes out
@@ -13032,22 +13068,46 @@ async def _event_group_confirm(context, eid: str, ev: dict) -> tuple:
     return True, "اتأكد"
 
 async def _event_group_countdown_step(context, eid: str, ev: dict, now: float) -> None:
-    """5️⃣ 4️⃣ 3️⃣ 2️⃣ 1️⃣ → "And so..." → "IT BEGINS." (each edited into the next), then the first question."""
+    """5️⃣ 4️⃣ 3️⃣ 2️⃣ 1️⃣ → "And so..." → "IT BEGINS." (each edited into the next), then the first question.
+    Every step is shown, in order, one after the other: a step is only counted as shown once Telegram accepted the edit,
+    and the next one is timed from THAT moment (not from the start). So a slow or rate-limited edit (the group's
+    20-messages-a-minute limit) only makes the countdown a little longer — it can no longer skip 1️⃣ / "And so..."."""
     g = ev["group"]
     cd = g.get("cd") or {}
-    elapsed = now - float(cd.get("t0") or now)
-    if elapsed >= EVENT_GROUP_COUNTDOWN_END:
-        g["phase"], g["cd"], g["next_at"] = None, None, now   # the first question goes out in this same step
-        await _event_persist_safe(context)
+    if now < float(cd.get("wait_until") or 0):                 # Telegram asked us to wait (flood control)
         return
-    stage = max(i for i, (at, _t) in enumerate(EVENT_GROUP_COUNTDOWN) if elapsed >= at)
-    if stage != cd.get("stage"):
-        cd["stage"] = stage
-        try:
-            await context.bot.edit_message_text(chat_id=g["chat_id"], message_id=cd["msg_id"],
-                                                text=EVENT_GROUP_COUNTDOWN[stage][1])
-        except Exception as e:
-            print(f"GROUP EVENT: countdown edit failed: {e}")
+    last = len(EVENT_GROUP_COUNTDOWN) - 1
+    stage = min(int(cd.get("stage") or 0), last)               # the step that is on screen right now
+    shown_at = float(cd.get("shown_at") or cd.get("t0") or now)
+    t0 = float(cd.get("t0") or now)
+    if now - t0 > 90:                                          # safety: never let a stuck countdown hold the event forever
+        stage = last
+        shown_at = now - EVENT_GROUP_COUNTDOWN_END
+    if stage >= last:
+        if now - shown_at >= EVENT_GROUP_COUNTDOWN_END - EVENT_GROUP_COUNTDOWN[last][0]:   # "IT BEGINS." has had its 2 s
+            g["phase"], g["cd"], g["next_at"] = None, None, now   # the first question goes out in this same step
+            await _event_persist_safe(context)
+        return
+    gap = EVENT_GROUP_COUNTDOWN[stage + 1][0] - EVENT_GROUP_COUNTDOWN[stage][0]
+    if now - shown_at < gap:
+        return
+    nxt = stage + 1
+    try:
+        await context.bot.edit_message_text(chat_id=g["chat_id"], message_id=cd["msg_id"], text=EVENT_GROUP_COUNTDOWN[nxt][1])
+    except RetryAfter as e:
+        ra = getattr(e, "retry_after", 3)
+        ra = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+        cd["wait_until"] = time.time() + ra + 0.3                # same step again once the wait is over
+        print(f"GROUP EVENT: countdown edit flood-wait {ra:.1f}s (step {nxt})")
+        return
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            cd["fails"] = int(cd.get("fails") or 0) + 1
+            print(f"GROUP EVENT: countdown edit failed ({cd['fails']}): {e}")
+            if cd["fails"] < 4:
+                cd["wait_until"] = time.time() + 1.0             # try the SAME step again
+                return
+    cd["stage"], cd["shown_at"], cd["fails"] = nxt, time.time(), 0
 
 async def _event_group_start(context, eid: str, ev: dict) -> tuple:
     """Starts (or restarts) the run: fresh answers, first question after a short pause. (ok, message)."""
