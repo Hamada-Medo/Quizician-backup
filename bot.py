@@ -18,6 +18,8 @@ import gc
 import gzip
 import hashlib
 import secrets
+import base64
+import hmac
 from io import BytesIO
 from datetime import time as dt_time, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -6797,6 +6799,22 @@ TOKEN_TIERS = (
     ("bronze", "🥉 Bronze",  5, 0.0150, "أسبوعين Plus",  0.025),
 )
 TOKEN_MIN_CASH = min(t[2] for t in TOKEN_TIERS)
+
+# ── Prize links for the compressor bot (single-use, activate the plan on tap) ──
+# The compressor bot MUST use the same PRIZE_LINK_SECRET, otherwise it rejects the link.
+PRIZE_LINK_SECRET = os.environ.get("PRIZE_LINK_SECRET") or "w6om4TR3t6NUQvKxvjU7lcp7pJprCXJcxLCP9yezESU"
+COMPRESSOR_BOT_USERNAME = "kemoPressionBot"   # without @
+# subscription prize per tier: (plan, days) — keep in step with the text in TOKEN_TIERS
+TOKEN_SUB_PLAN = {"gold": ("pro", 30), "silver": ("plus", 30), "bronze": ("plus", 14)}
+
+def make_prize_link(tier: str, days: int) -> str:
+    """tier: 'plus' or 'pro'. Returns a single-use link worth `days` days of that plan."""
+    tier_key = {"plus": "pl", "pro": "pr"}[tier]
+    nonce = secrets.token_hex(5)                       # unique per prize, makes it single-use
+    sig = base64.urlsafe_b64encode(
+        hmac.new(PRIZE_LINK_SECRET.encode(), f"{tier_key}{days}_{nonce}".encode(), hashlib.sha256).digest()[:12]
+    ).decode().rstrip("=")
+    return f"https://t.me/{COMPRESSOR_BOT_USERNAME}?start=prz_{tier_key}{days}_{nonce}_{sig}"
 # Everything that differs between the two universities. MNU is deliberately harder (and never told): rarer Quizzits,
 # fewer prizes inside them, potatoes stack twice at most, mostly subscriptions, and a brake for their exam-night peaks
 # (eased on purpose: on your real finals nights it still keeps spending to ~17-19 of 25 pounds and gives ~20 prizes).  p0/k/pmax/wrong = chance curve · odds_scale/pity_scale/pot_max = prize odds ·
@@ -7084,6 +7102,8 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
             u["cash"] = True
         out["prize_id"] = len(st["prizes"]) + 1
         st["prizes"].append({"id": out["prize_id"], "uid": uid, "g": grp, "tier": tier, "kind": kind, "cash": cash, "at": int(now), "paid": False})
+        if kind != "cash":                               # subscription → its activation link, made once and kept with the prize
+            out["link"] = st["prizes"][-1]["link"] = make_prize_link(*TOKEN_SUB_PLAN[tier])
         if pool["budget_left"] < TOKEN_MIN_CASH and not pool.get("cash_out"):   # this pool's cash is gone — subscriptions only until you end it
             pool["cash_out"], pool["cash_out_at"], out["cash_out"] = True, now, True
     out["budget_left"] = pool["budget_left"]
@@ -7116,7 +7136,15 @@ def _token_result_text(out: dict) -> str:
         return "🥔 <b>بطاطس!</b>\nالمرة دي مفيش جايزة 😂 كمّل حل وجرّب تاني."
     return (f"{_token_tier(out['tier'])[1]} <b>مبروك!</b> 🎉\n"
             f"كسبت: <b>{_token_reward_text(out['tier'], out['kind'])}</b>\n"
-            f"🆔 رقم الجايزة: <b>#{out['prize_id']}</b>\n{TOKEN_CLAIM_TEXT}")
+            f"🆔 رقم الجايزة: <b>#{out['prize_id']}</b>\n{_token_claim_line(out)}")
+
+def _token_claim_line(out: dict) -> str:
+    if out.get("kind") == "cash":
+        return TOKEN_CLAIM_TEXT
+    link = out.get("link")
+    if not link:                                        # preview / trailer: never a real link
+        return "⚡ لينك التفعيل بيظهر هنا للفايز الحقيقي."
+    return f'⚡ <a href="{link}">فعّل اشتراكك دلوقتي</a>\n(اللينك بيشتغل مرة واحدة بس، متبعتوش لحد)'
 
 async def _token_reveal(context, chat_id: int, out: dict) -> None:
     """Same code for real winners and /token_preview, so what you see is what students get."""
@@ -7129,6 +7157,19 @@ async def _token_reveal(context, chat_id: int, out: dict) -> None:
         await m.edit_text(f"<b>{TOKEN_EVENT_NAME}</b>\n{_token_result_text(out)}", parse_mode=ParseMode.HTML)
     except Exception as e:
         print("TOKEN REVEAL ERROR:", e)
+        if not out.get("link"):
+            return
+        try:                                             # the animation failed — still deliver the link
+            await context.bot.send_message(chat_id, _token_result_text(out), parse_mode=ParseMode.HTML)
+        except Exception as e2:
+            print("TOKEN LINK SEND ERROR:", e2)
+            return
+    if out.get("link"):                                  # link reached the winner → mark the prize delivered
+        prize = next((x for x in TOKEN_STATE["prizes"] if x.get("link") == out["link"]), None)
+        if prize:
+            prize["paid"] = True
+            _token_mark_dirty()
+            await _flush_token_if_dirty()
 
 def _token_gtag(grp: str) -> str:
     return TOKEN_GROUPS.get(grp, {}).get("label", grp.upper())
@@ -7289,6 +7330,92 @@ async def token_preview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _token_reveal(context, update.effective_chat.id, out)
 
 
+# ── 🎞 /tokentrailer — a one-shot teaser that types itself out after the NEXT question you answer ──
+TOKEN_TRAILER_TEXT     = "...Hey uhh"
+TOKEN_TRAILER_DELAY    = 1.0             # seconds after your answer before the first frame appears
+TOKEN_TRAILER_DURATION = 2.0             # seconds from the first frame to the last one
+TOKEN_TRAILER_ARMED: dict = {}           # user id -> text; one-shot, in memory only (a restart disarms it)
+TOKEN_TRAILER_WATCH: dict = {}           # poll id -> chat id: anonymous quiz polls (typed z-text questions) — see below
+
+def _token_trailer_frames(text: str) -> list:
+    """'...Hey uhh' → [('.', 0), ('..', w), ('...', w), ('...Hey', w), ('...Hey uhh', w)] where w is the
+    weight of the pause BEFORE that frame (all equal, so the edits are evenly spread over TOKEN_TRAILER_DURATION)."""
+    m = re.match(r"^(\.*)(.*?)(\.*)$", (text or "").strip(), re.S)
+    lead, body, trail = m.groups() if m else ("", text or "", "")
+    frames = [("." * i, 1.0) for i in range(1, len(lead) + 1)]
+    words = body.split()
+    frames += [(lead + " ".join(words[:i]), 1.0) for i in range(1, len(words) + 1)]
+    frames += [(lead + " ".join(words) + "." * i, 1.0) for i in range(1, len(trail) + 1)]
+    out = []
+    for f, w in frames:                                   # never send the same text twice in a row
+        if not out or out[-1][0] != f:
+            out.append((f, w))
+    if not out:
+        return [((text or "…").strip() or "…", 0.0)]
+    return [(out[0][0], 0.0)] + out[1:]
+
+async def _token_trailer_play(msg, frames: list) -> None:
+    total = sum(w for _f, w in frames[1:]) or 1.0
+    for f, w in frames[1:]:
+        await asyncio.sleep(TOKEN_TRAILER_DURATION * w / total)
+        for attempt in range(2):
+            try:
+                await msg.edit_text(f)
+                break
+            except Exception as e:
+                s = str(e).lower()
+                if "not modified" in s:
+                    break
+                ra = getattr(e, "retry_after", None)
+                if ra is not None and attempt == 0:       # Telegram flood-wait: wait it out once, then try this frame again
+                    await asyncio.sleep(min(3.0, ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)) + 0.2)
+                    continue
+                print("TOKEN TRAILER EDIT ERROR:", e)
+                break
+
+async def _token_trailer_run(context, user_id: int, text: str) -> None:
+    try:
+        await asyncio.sleep(TOKEN_TRAILER_DELAY)
+        frames = _token_trailer_frames(text)
+        msg = await context.bot.send_message(user_id, frames[0][0])
+        await _token_trailer_play(msg, frames)
+    except Exception as e:
+        print("TOKEN TRAILER ERROR:", e)
+
+async def _token_trailer_fire(context, user_id: int) -> None:
+    """Called when this user answers a quiz: if they armed /tokentrailer, the teaser starts (after TOKEN_TRAILER_DELAY) and types
+    itself out in the background — the next question is never held up. One shot."""
+    text = TOKEN_TRAILER_ARMED.pop(user_id, None)
+    if text is not None:
+        _spawn_bg(_token_trailer_run(context, user_id, text))
+
+# Typed (z-marked) questions are sent as ANONYMOUS polls — Telegram never tells the bot who voted on those (no poll_answer).
+# But in a private chat only one person can vote, so the poll update ("1 vote now") is the answer.
+def _token_trailer_watch(msg, poll_kwargs: dict) -> None:
+    try:
+        if poll_kwargs.get("is_anonymous") and msg and msg.poll and poll_kwargs["chat_id"] > 0:
+            TOKEN_TRAILER_WATCH[msg.poll.id] = poll_kwargs["chat_id"]
+            while len(TOKEN_TRAILER_WATCH) > 500:
+                TOKEN_TRAILER_WATCH.pop(next(iter(TOKEN_TRAILER_WATCH)))
+    except Exception as e:
+        print("TOKEN TRAILER WATCH ERROR:", e)
+
+async def _token_trailer_poll_update(context, poll) -> None:
+    if poll is not None and poll.id in TOKEN_TRAILER_WATCH and (poll.total_voter_count or 0) > 0:
+        await _token_trailer_fire(context, TOKEN_TRAILER_WATCH.pop(poll.id))
+
+async def token_trailer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/tokentrailer [text] — arm it (default "...Hey uhh"); /tokentrailer off — disarm."""
+    if not is_creator(update):
+        await update.message.reply_text(MSG_ADMIN_ONLY); return
+    uid, arg = update.effective_user.id, " ".join(context.args or []).strip()
+    if arg.lower() == "off":
+        TOKEN_TRAILER_ARMED.pop(uid, None)
+        await update.message.reply_text("🎞 التريلر اتلغى."); return
+    TOKEN_TRAILER_ARMED[uid] = arg or TOKEN_TRAILER_TEXT
+    await update.message.reply_text(f"🎞 جاهز. أول سؤال هتجاوب عليه هييجي بعده التريلر (بعد ثانية):\n<code>{html.escape(TOKEN_TRAILER_ARMED[uid])}</code>\n"
+                                    "(مرة واحدة — <code>/tokentrailer off</code> يلغيه)", parse_mode=ParseMode.HTML)
+
 # ── 🎛 dashboard: /token — everything above as buttons ──────────
 TOKEN_CB = "tok"
 TOKEN_WIN_PAGE = 8
@@ -7374,7 +7501,8 @@ def _token_main_kb() -> InlineKeyboardMarkup:
         rows.append([B("🔄 Refresh", callback_data=f"{TOKEN_CB}:main")])
     rows.append([B("🏆 Winners", callback_data=f"{TOKEN_CB}:win:0:all"), B("📜 Recent", callback_data=f"{TOKEN_CB}:log"),
                  B("👥 Top players", callback_data=f"{TOKEN_CB}:top")])
-    rows.append([B("⚙️ Odds & settings", callback_data=f"{TOKEN_CB}:odds"), B("🎬 Preview", callback_data=f"{TOKEN_CB}:pvm")])
+    rows.append([B("⚙️ Odds & settings", callback_data=f"{TOKEN_CB}:odds"), B("🎬 Preview", callback_data=f"{TOKEN_CB}:pvm"),
+                 B("🎞 Trailer", callback_data=f"{TOKEN_CB}:trl")])
     return InlineKeyboardMarkup(rows)
 
 def _token_back_kb(extra: list | None = None) -> InlineKeyboardMarkup:
@@ -7392,7 +7520,8 @@ def _token_winners_view(page: int, flt: str = "all") -> tuple:
         lines.append("لسه محدش كسب.")
     for p in chunk:
         lines.append(f"{'✅' if p.get('paid') else '⬜'} <b>#{p['id']}</b> · {_token_gtag(p.get('g', 'mfm'))} · {_token_name(p['uid'])} (<code>{p['uid']}</code>)\n"
-                     f"     {_token_tier(p['tier'])[1]} · {_token_reward_text(p['tier'], p['kind'])}")
+                     f"     {_token_tier(p['tier'])[1]} · {_token_reward_text(p['tier'], p['kind'])}"
+                     + (f' · <a href="{p["link"]}">لينك التفعيل</a>' if p.get("link") else ""))
     lines.append("\n<i>دوس على رقم الجايزة عشان تعلّم إنها اتسلّمت/ترجّعها.</i>")
     B, rows = InlineKeyboardButton, []
     rows.append([B(("• " if flt == f else "") + lab, callback_data=f"{TOKEN_CB}:win:0:{f}") for f, lab in (("all", "All"), ("mfm", "MFM"), ("mnu", "MNU"))])
@@ -7454,6 +7583,36 @@ def _token_preview_menu_kb() -> InlineKeyboardMarkup:
     for t in TOKEN_TIERS:
         rows.append([B(f"{t[1]} 💰", callback_data=f"{TOKEN_CB}:pv:{t[0]}:cash"), B(f"{t[1]} ⭐", callback_data=f"{TOKEN_CB}:pv:{t[0]}:sub")])
     return _token_back_kb(rows)
+
+async def prize_link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/prize_link <plus|pro> <days> [ID or nickname] — creator only. With a user, the bot sends it to them."""
+    if not is_creator(update):
+        await update.message.reply_text(MSG_ADMIN_ONLY); return
+    args = context.args or []
+    plan = args[0].lower() if args else ""
+    days = int(args[1]) if len(args) > 1 and args[1].isdecimal() else 0
+    if plan not in ("plus", "pro") or not 0 < days <= 366:
+        await update.message.reply_text("الاستخدام: /prize_link <plus|pro> <days> [ID أو nickname]\nمثال: /prize_link pro 7")
+        return
+    uid = None
+    if len(args) > 2:
+        uid = _resolve_user_ref(" ".join(args[2:]))
+        if uid is None:
+            await update.message.reply_text("⚠️ مش لاقي المستخدم ده."); return
+    link = make_prize_link(plan, days)
+    label = f"{plan.title()} لمدة {days} يوم"
+    if uid is None:
+        await update.message.reply_text(f"🎁 {label} (مرة واحدة بس):\n{link}", disable_web_page_preview=True)
+        return
+    try:
+        await context.bot.send_message(
+            uid, f"🎁 <b>مبروك!</b> كسبت اشتراك {label} في @{COMPRESSOR_BOT_USERNAME}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚡ فعّل الاشتراك", url=link)]]))
+        await update.message.reply_text(f"✅ اللينك اتبعت لـ {_token_name(uid)}", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print("PRIZE LINK SEND ERROR:", e)
+        await update.message.reply_text(f"⚠️ معرفتش أبعتله. اللينك:\n{link}", disable_web_page_preview=True)
 
 async def token_dashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/token — the dashboard (creator only)."""
@@ -7521,6 +7680,9 @@ async def _token_cb_inner(update: Update, context: ContextTypes.DEFAULT_TYPE, q)
     elif act == "odds":
         await q.answer()
         await _token_show(q, *_token_odds_view())
+    elif act == "trl":
+        TOKEN_TRAILER_ARMED[q.from_user.id] = TOKEN_TRAILER_TEXT
+        await q.answer("🎞 جاهز — أول سؤال هتجاوب عليه هييجي بعده التريلر", show_alert=True)
     elif act == "pvm":
         await q.answer()
         await _token_show(q, "🎬 <b>Preview</b> — نفس الـ reveal اللي الطلبة بيشوفوه، بيانات وهمية ومفيش حاجة بتتخصم.\nاختار نتيجة:",
@@ -8728,6 +8890,7 @@ async def _send_quiz_poll(
             _remember_bookmarkable_question(
                 poll_kwargs["chat_id"], msg.message_id, question_key=qkey, metadata=metadata,
             )
+            _token_trailer_watch(msg, poll_kwargs)
             await _maybe_send_zikr_poll(context, poll_kwargs["chat_id"])
             return msg
         except Exception as e:
@@ -8741,6 +8904,7 @@ async def _send_quiz_poll(
     _remember_bookmarkable_question(
         poll_kwargs["chat_id"], msg.message_id, question_key=qkey, metadata=metadata,
     )
+    _token_trailer_watch(msg, poll_kwargs)
     await _maybe_send_zikr_poll(context, poll_kwargs["chat_id"])
     return msg
 
@@ -9719,6 +9883,7 @@ async def _delayed_poll_timeout_check(context: ContextTypes.DEFAULT_TYPE, poll) 
 
 async def poll_update_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     poll = update.poll
+    await _token_trailer_poll_update(context, poll)   # 🎞 /tokentrailer on anonymous (typed z-text) polls
 
     # Independent of everything else below (which is about the ORIGINAL
     # channel poll an admin uploaded) — this is about whichever poll
@@ -10184,6 +10349,7 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     _update_telegram_name(user_id, answer.user)
     _stamp_last_answer(user_id)
+    await _token_trailer_fire(context, user_id)   # 🎞 /tokentrailer (one shot)
 
     event_session = EVENT_SESSIONS.get(user_id)
     if event_session and event_session.get("current_poll_id") == poll_id:
@@ -22957,6 +23123,8 @@ ADMIN_TUTORIAL_CREATOR_SECTION = (
     "👑 <b>6. Creator-only tools</b>\n\n"
     "<b>/dev_panel</b>\n"
     "Control panel with a stats snapshot and shortcuts: Set year, Users, Backups, Daily module.\n\n"
+    "<b>/prize_link</b> &lt;plus|pro&gt; &lt;days&gt; [ID or nickname]\n"
+    "Makes a single-use activation link for the compressor bot, and sends it to that user if you name one.\n\n"
     "<b>/daily_module</b>\n"
     "Pick a year, then a module (and optionally specific lectures) to scope the Daily Quiz. Use the off option to return to the default.\n\n"
     "<b>/health</b>\n"
@@ -28265,6 +28433,8 @@ app.add_handler(CommandHandler("token_end",        token_end_cmd))
 app.add_handler(CommandHandler("token_status",     token_status_cmd))
 app.add_handler(CommandHandler("token_preview",    token_preview_cmd))
 app.add_handler(CommandHandler("token",            token_dashboard_cmd))
+app.add_handler(CommandHandler("prize_link",       prize_link_cmd))
+app.add_handler(CommandHandler("tokentrailer",     token_trailer_cmd))
 app.add_handler(CallbackQueryHandler(token_cb, pattern=r"^tok:"), group=-1)
 app.add_handler(CommandHandler("reply",            reply_cmd))
 app.add_handler(CallbackQueryHandler(reply_cb, pattern=r"^rpl:"), group=-1)
