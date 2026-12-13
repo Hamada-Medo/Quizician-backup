@@ -6756,7 +6756,7 @@ async def restore_report_threads_from_channel(app) -> str:
 # 💠 THE QUIZZITS HUNT — every NEW correct answer can drop a Quizzit; a Quizzit is 🥇/🥈/🥉 or 🥔.
 #
 #   /token                         creator: the dashboard (everything below as buttons)
-#   /token_start [mfm] [days] [mnu]   creator: start (defaults: MFM 75 pounds, ~6 days, MNU 25 pounds)
+#   /token_start [mfm] [days] [mnu]   creator: start (defaults: MFM 100 pounds, ~3 days, MNU 0 pounds = subscriptions only)
 #   /token_end · /token_status · /token_preview [tier] [cash|sub]
 #
 # Two SEPARATE pools — MFM and MNU — each with its own budget, traffic brake, odds and cash/subscription split
@@ -6767,12 +6767,14 @@ async def restore_report_threads_from_channel(app) -> str:
 #          new correct answer, −wrong for every new WRONG answer (never below 0), reset to 0 when the chance hits.
 # Layer 2  tier odds GIVEN a Quizzit (TOKEN_TIERS × the pool's odds_scale). Pity: every 🥔 in a row adds pity_step to the
 #          prize odds (MFM: stacks until the player wins; MNU: stacks at most twice), reset by any win.
-# Layer 3  cash-or-subscription is rolled by the bot (MFM 30/70, MNU 15/85).
+# Layer 3  cash-or-subscription is rolled by the bot (MFM 30/70, MNU 0/100 = subscriptions only).
+# Dynamic  🎚 (MFM): the prize odds are multiplied by a factor re-solved every minute so the pool's cash lasts the whole target
+#          window and gets used up (see _token_dyn_get): it follows the REAL answers/hour and what was really paid so far.
 # Surge    🚦 brake (per pool): when answers/hour jump far above that pool's normal, a day is far busier than planned, or
 #          money goes out faster than the plan, only a fraction of the drops are actually given.
 # Safety   cash only if it fits the pool's budget left (else the same prize becomes the subscription); one cash prize per
 #          player; max TOKEN_MAX_WINS_PER_USER prizes per player; each question counts once per player (right, wrong or
-#          timed out → 🔹 afterwards). When a pool's cash runs out you get a message and that pool keeps giving
+#          timed out → 🔸 afterwards). When a pool's cash runs out you get a message and that pool keeps giving
 #          SUBSCRIPTIONS only until you end the event. Every Quizzit is logged to token_log.jsonl.
 # The roll is synchronous (no await between "check budget" and "deduct"), so two players can never win the same money.
 # ═══════════════════════════════════════════════════════════════
@@ -6785,13 +6787,14 @@ TOKEN_EVENT_GROUP_ID     = -1005869221655   # private group for the pinned backu
 TOKEN_BACKUP_MIN_INTERVAL = 900    # seconds
 TOKEN_EVENT_NAME         = "The Quizzits Hunt 🔎"
 TOKEN_CLAIM_TEXT         = "الإدارة هتتواصل معاك لتسليم الجايزة."
-TOKEN_DEFAULT_BUDGET     = 75.0    # MFM pool
-TOKEN_MNU_DEFAULT_BUDGET = 25.0    # MNU pool (separate money)
-TOKEN_DEFAULT_DAYS       = 6       # pace target for both pools
+TOKEN_DEFAULT_BUDGET     = 100.0   # MFM pool
+TOKEN_MNU_DEFAULT_BUDGET = 0.0     # MNU pool: no cash, subscriptions only
+TOKEN_DEFAULT_DAYS       = 3       # pace target for both pools (72 hours)
 TOKEN_REMIND_HOURS       = 12      # while a pool's cash is gone and the event still runs, remind the admin this often
+TOKEN_EVENT_BOOST        = 2.0     # answering a (ranked) /event run: this × the Quizzit chance; Quizzits are revealed only after the run ends
 TOKEN_MAX_WINS_PER_USER  = 4       # prizes (any kind) one player can win in a whole event; 0 = unlimited
 TOKEN_BUCKET_SECONDS     = 600
-TOKEN_GRADE_BRAKE_EXP    = 0.4     # the 🟥..🟪 colour only feels the brake this much (brake ** 0.4), so colours keep moving even in a surge
+TOKEN_GRADE_BRAKE_EXP    = 0.4     # the 🔴..🟣 colour only feels the brake this much (brake ** 0.4), so colours keep moving even in a surge
 # (key, label, cash pounds, base odds given a Quizzit, subscription text, pity step per 🥔 in a row)
 TOKEN_TIERS = (
     ("gold",   "🥇 Gold",   15, 0.0015, "شهر Pro",       0.010),
@@ -6816,17 +6819,18 @@ def make_prize_link(tier: str, days: int) -> str:
     ).decode().rstrip("=")
     return f"https://t.me/{COMPRESSOR_BOT_USERNAME}?start=prz_{tier_key}{days}_{nonce}_{sig}"
 # Everything that differs between the two universities. MNU is deliberately harder (and never told): rarer Quizzits,
-# fewer prizes inside them, potatoes stack twice at most, mostly subscriptions, and a brake for their exam-night peaks
-# (eased on purpose: on your real finals nights it still keeps spending to ~17-19 of 25 pounds and gives ~20 prizes).  p0/k/pmax/wrong = chance curve · odds_scale/pity_scale/pot_max = prize odds ·
+# fewer prizes inside them, potatoes stack twice at most, subscriptions only (no cash budget), and a light brake for their exam-night peaks
+# (deliberately gentle: with no cash to protect it only softens extreme spikes).  p0/k/pmax/wrong = chance curve · odds_scale/pity_scale/pot_max = prize odds ·
 # expected = planned NEW correct answers/day · peak/tol/bmin/bstr = brake · grade_n = answers-without-a-Quizzit where
-# the 🟥🟨🟩🟦🟪 colour changes (same for both, so MNU's colours look just like MFM's).
+# the 🔴🟡🟢🔵🟣 colour changes (same for both, so MNU's colours look just like MFM's).
 TOKEN_GROUPS = {
     "mfm": {"label": "MFM", "p0": 0.010, "k": 0.0008, "pmax": 0.15, "wrong": 0.0005,
             "odds_scale": 1.0, "pity_scale": 1.0, "pot_max": None, "cash_share": 0.30,
-            "expected": 6000, "peak": 3.5, "tol": 1.3, "bmin": 0.10, "bstr": 0.7, "grade_n": (8, 19, 35, 56)},
+            "expected": 3500, "peak": 3.5, "tol": 1.3, "bmin": 0.10, "bstr": 0.7, "grade_n": (8, 19, 35, 56),
+            "dyn": True, "dyn_min": 0.05, "dyn_max": 20.0},
     "mnu": {"label": "MNU", "p0": 0.006, "k": 0.0005, "pmax": 0.10, "wrong": 0.0005,
-            "odds_scale": 0.6, "pity_scale": 0.6, "pot_max": 2, "cash_share": 0.15,
-            "expected": 2500, "peak": 4.0, "tol": 1.5, "bmin": 0.25, "bstr": 0.6, "grade_n": (8, 19, 35, 56)},
+            "odds_scale": 0.6, "pity_scale": 0.6, "pot_max": 2, "cash_share": 0.0,
+            "expected": 2500, "peak": 6.0, "tol": 2.5, "bmin": 0.60, "bstr": 0.4, "grade_n": (8, 19, 35, 56)},
 }
 
 def _token_group(uid) -> str:
@@ -6837,11 +6841,12 @@ def _token_group(uid) -> str:
 
 def _token_blank_pool(budget: float = 0.0) -> dict:
     return {"budget": float(budget), "budget_left": float(budget), "counted": 0, "tokens": 0, "held": 0,
-            "cash_out": False, "cash_out_at": None, "last_remind": 0, "buckets": {}}
+            "cash_out": False, "cash_out_at": None, "last_remind": 0, "buckets": {}, "exp": 0.0}
 
 def _token_blank_state() -> dict:
     return {"active": False, "started_at": None, "ended_at": None, "target_days": TOKEN_DEFAULT_DAYS,
-            "pools": {g: _token_blank_pool() for g in TOKEN_GROUPS}, "lecs": {}, "users": {}, "prizes": []}
+            "pools": {g: _token_blank_pool() for g in TOKEN_GROUPS}, "lecs": {}, "users": {}, "prizes": [],
+            "intro": [], "intro2": [], "intro_pending": {}, "event_hold": {}}
 
 TOKEN_STATE: dict = _token_blank_state()
 TOKEN_SEEN: dict = {}            # uid -> set of crc32(question key)  (each question counts once per player)
@@ -6899,11 +6904,17 @@ async def _flush_token_if_dirty() -> None:
 async def _token_flush_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         await _flush_token_if_dirty()
+        for _uid_s, _ents in list((TOKEN_STATE.get("event_hold") or {}).items()):   # safety net: run is gone but Quizzits still held
+            try:
+                if int(_uid_s) not in EVENT_SESSIONS and time.time() - max((e.get("t", 0) for e in _ents), default=0) > 90:
+                    await _token_release_held(context, int(_uid_s))
+            except Exception as _e:
+                print("TOKEN HOLD SWEEP ERROR:", _e)
         await backup_token_event_to_channel(context)
         st = TOKEN_STATE
         if st["active"]:
             for grp, pool in st["pools"].items():
-                if not pool.get("cash_out"):
+                if not pool.get("cash_out") or float(pool.get("budget") or 0) <= 0:   # never had cash (e.g. MNU 0) -> nothing to remind about
                     continue
                 last = max(pool.get("last_remind") or 0, pool.get("cash_out_at") or 0)
                 if time.time() - last >= TOKEN_REMIND_HOURS * 3600:
@@ -6998,28 +7009,105 @@ def _token_brake(now: float, grp: str = "mfm") -> tuple:
     day_rate = mean_h * 24.0
     m_plan = min(1.0, g["tol"] * g["expected"] / day_rate) if day_rate > 0 else 1.0
     m_plan = 1.0 - (1.0 - m_plan) * min(1.0, age / 86400.0)               # more players than planned, all day (trusted after a full day)
+    if g.get("dyn"):
+        m_plan = 1.0                                     # 🎚 the dynamic odds already follow the real volume
     m_traffic = min(m_surge, m_plan)
     elapsed_days = (now - (st.get("started_at") or now)) / 86400
     days_left = max(0.5, st["target_days"] - elapsed_days)
     planned_per_day = pool["budget"] / max(0.5, st["target_days"]) if pool["budget"] else 0
     m_pace = min(1.0, max(0.0, (pool["budget_left"] / days_left) / planned_per_day)) if planned_per_day else 1.0
-    if pool.get("cash_out"):
-        m_pace = 1.0                                     # cash is already gone: nothing left to pace, subscriptions keep flowing
+    if pool.get("cash_out") or g.get("dyn"):
+        m_pace = 1.0                                     # cash is already gone / 🎚 dynamic odds do the pacing: nothing left to pace, subscriptions keep flowing
     m = max(g["bmin"], min(m_traffic, m_pace) ** g["bstr"])
     return m, rate_h, m_traffic, m_pace
 
-def _token_odds(pot: int, grp: str = "mfm") -> list:
+_TOKEN_GAP_CACHE: dict = {}
+
+def _token_gap_cached(grp: str) -> float:
+    if grp not in _TOKEN_GAP_CACHE:
+        _TOKEN_GAP_CACHE[grp] = _token_avg_gap(grp)
+    return _TOKEN_GAP_CACHE[grp]
+
+def _token_cash_per_answer(grp: str, mult: float) -> float:
+    """Model: pounds of CASH paid per new correct answer when the prize odds are `mult`x (🥔 pity included, brake off).
+    Renewal maths over the potato streak: expected cash and expected Quizzits per prize cycle, divided by answers per Quizzit."""
+    g, reach, length, reward = TOKEN_GROUPS[grp], 1.0, 0.0, 0.0
+    for k in range(0, 400):
+        o = _token_odds(k, grp, mult)
+        length += reach
+        reward += reach * sum(x * t[2] for x, t in zip(o, TOKEN_TIERS)) * g["cash_share"]
+        reach *= 1.0 - sum(o)
+        if reach < 1e-9:
+            break
+    return (reward / length) / _token_gap_cached(grp) if length else 0.0
+
+def _token_dyn_hours_left(now: float) -> float:
+    st = TOKEN_STATE
+    return max(0.25, st["target_days"] * 24.0 - max(0.0, (now - (st.get("started_at") or now)) / 3600.0))
+
+_TOKEN_DYN_CACHE: dict = {}
+
+def _token_dyn_get(now: float, grp: str) -> tuple:
+    """🎚 -> (prize-odds multiplier, model cash-per-answer at that multiplier). Dynamic prize odds: spreads what is LEFT of
+    the pool's cash over the time that is LEFT. allowance per answer = budget_left / (answers expected in the remaining
+    hours); the multiplier is whatever makes the model's cash-per-answer (x an efficiency learned from what was REALLY
+    paid so far vs what the model expected) equal that allowance. Spent too fast -> it drops, too slow -> it rises, so the
+    pool lasts the whole window and gets used up. Real traffic replaces the planned traffic after ~6 hours.
+    Cached for a minute (the bisection is not free)."""
+    g, st, pool = TOKEN_GROUPS[grp], TOKEN_STATE, _token_pool(grp)
+    if not g.get("dyn") or not pool.get("budget") or pool.get("cash_out"):
+        return 1.0, 0.0
+    key = int(now // 60)
+    hit = _TOKEN_DYN_CACHE.get(grp)
+    if hit and hit[0] == key and hit[3] == st.get("started_at"):
+        return hit[1], hit[2]
+    hours_left = _token_dyn_hours_left(now)
+    elapsed_h = max(0.0, (now - (st.get("started_at") or now)) / 3600.0)
+    _rate_now, mean_h = _token_rates(now, grp)
+    w = min(1.0, elapsed_h / 6.0)                                   # trust the real traffic after ~6 hours
+    rate = max((1.0 - w) * g["expected"] / 24.0 + w * mean_h, g["expected"] / 24.0 * 0.25)
+    brake = max(0.2, _token_brake(now, grp)[0])
+    spent = pool["budget"] - pool["budget_left"]
+    eff = min(4.0, max(0.15, (spent + 5.0) / (pool.get("exp", 0.0) + 5.0)))   # real money paid / money the model expected
+    target = pool["budget_left"] / (rate * hours_left * brake) / eff          # model cash-per-answer we are aiming for
+    lo, hi = g.get("dyn_min", 0.05), g.get("dyn_max", 6.0) * (2.0 if hours_left <= 6 else 1.0)   # last 6h: may push harder
+    if target <= _token_cash_per_answer(grp, lo):
+        mult = lo
+    elif target >= _token_cash_per_answer(grp, hi):
+        mult = hi
+    else:
+        a, b = lo, hi
+        for _ in range(24):                                         # cash-per-answer rises with mult -> bisection
+            mid = (a + b) / 2.0
+            if _token_cash_per_answer(grp, mid) < target:
+                a = mid
+            else:
+                b = mid
+        mult = (a + b) / 2.0
+    cpa = _token_cash_per_answer(grp, mult)
+    _TOKEN_DYN_CACHE[grp] = (key, mult, cpa, st.get("started_at"))
+    return mult, cpa
+
+def _token_dyn_mult(now: float, grp: str, brake: float = 1.0) -> float:
+    return _token_dyn_get(now, grp)[0]
+
+def _token_dyn_track(pool: dict, now: float, grp: str) -> None:
+    """Every counted answer adds the model's expected cash to the pool's ledger (feeds the efficiency above)."""
+    if TOKEN_GROUPS[grp].get("dyn") and pool.get("budget") and not pool.get("cash_out"):
+        pool["exp"] = pool.get("exp", 0.0) + _token_dyn_get(now, grp)[1]
+
+def _token_odds(pot: int, grp: str = "mfm", mult: float = 1.0) -> list:
     """Per-tier odds for a Quizzit when the player already got `pot` 🥔 in a row (MNU: pity stops growing after pot_max)."""
     g = TOKEN_GROUPS[grp]
     k = max(0, pot if g["pot_max"] is None else min(pot, g["pot_max"]))
-    o = [t[3] * g["odds_scale"] + t[5] * g["pity_scale"] * k for t in TOKEN_TIERS]
+    o = [(t[3] * g["odds_scale"] + t[5] * g["pity_scale"] * k) * mult for t in TOKEN_TIERS]
     tot = sum(o)
     return [x / tot for x in o] if tot > 1 else o
 
-def _token_pick(budget_left: float, cash_allowed: bool, pot: int = 0, grp: str = "mfm", rng=random.random):
+def _token_pick(budget_left: float, cash_allowed: bool, pot: int = 0, grp: str = "mfm", rng=random.random, mult: float = 1.0):
     """-> (tier_key|None, kind 'cash'|'sub'|None, cash). None tier = 🥔."""
     r, acc, share = rng(), 0.0, TOKEN_GROUPS[grp]["cash_share"]
-    for (key, _label, cash, _base, _sub, _step), odds in zip(TOKEN_TIERS, _token_odds(pot, grp)):
+    for (key, _label, cash, _base, _sub, _step), odds in zip(TOKEN_TIERS, _token_odds(pot, grp, mult)):
         acc += odds
         if r < acc:
             if cash_allowed and cash <= budget_left and rng() < share:
@@ -7048,7 +7136,7 @@ def _token_user(uid: int, grp: str) -> dict:
         u["s"] = u.get("n", 0) * TOKEN_GROUPS[grp]["k"]
     return u
 
-def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random, correct: bool = True) -> dict | None:
+def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random, correct: bool = True, boost: float = 1.0) -> dict | None:
     """One answer to a question the player hasn't used yet. Right OR wrong, the question is used up for them; a wrong
     one also lowers their chance a little, and only a correct one can drop a Quizzit. Synchronous on purpose (see
     header). None = nothing happened."""
@@ -7070,8 +7158,9 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
     now = time.time() if now is None else now
     pool["counted"] += 1
     _token_bucket_add(pool, now)
+    _token_dyn_track(pool, now, grp)
     n, s = u["n"], u["s"]
-    p = _token_chance(s, grp)
+    p = min(1.0, _token_chance(s, grp) * boost)
     u["n"], u["s"] = n + 1, s + g["k"]
     if rng() >= p:
         return None
@@ -7084,11 +7173,12 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
     u["tokens"] += 1
     pool["tokens"] += 1
     pot = u["pot"]
-    tier, kind, cash = _token_pick(pool["budget_left"], not u["cash"], pot, grp, rng)
+    dyn = _token_dyn_mult(now, grp, brake)               # 🎚 prize-odds multiplier that keeps the pool on schedule
+    tier, kind, cash = _token_pick(pool["budget_left"], not u["cash"], pot, grp, rng, dyn)
     capped = bool(tier and TOKEN_MAX_WINS_PER_USER and u["wins"] >= TOKEN_MAX_WINS_PER_USER)
     if capped:
         tier, kind, cash = None, None, 0                 # reached the per-player prize cap: always a 🥔, pity untouched
-    out = {"uid": uid, "grp": grp, "n": n, "p": p, "brake": brake, "pot": pot, "tier": tier, "kind": kind, "cash": cash,
+    out = {"uid": uid, "grp": grp, "n": n, "p": p, "brake": brake, "dyn": dyn, "pot": pot, "tier": tier, "kind": kind, "cash": cash,
            "prize_id": None, "cash_out": False}
     if capped:
         pass
@@ -7109,7 +7199,7 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
     out["budget_left"] = pool["budget_left"]
     try:   # audit trail: every Quizzit with its n, chance, brake and result
         with open(TOKEN_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"t": int(now), "uid": uid, "g": grp, "n": n, "p": round(p, 5), "brake": round(brake, 3), "rate_h": int(rate_h),
+            f.write(json.dumps({"t": int(now), "uid": uid, "g": grp, "n": n, "p": round(p, 5), "brake": round(brake, 3), "dyn": round(dyn, 3), "rate_h": int(rate_h),
                                 "pot": pot, "tier": tier, "kind": kind, "cash": cash, "prize": out["prize_id"],
                                 "left": pool["budget_left"]}, ensure_ascii=False) + "\n")
     except OSError as e:
@@ -7130,21 +7220,73 @@ def _token_reward_text(tier: str, kind: str) -> str:
     _k, _l, cash, _o, sub, _s = _token_tier(tier)
     return f"💰 {cash} جنيه" if kind == "cash" else f"⭐ {sub} في @KemoPressionBot"
 
+TOKEN_WIN_HEADER = "The Quizzits Hunt! 🔎🔮"
+
+def _token_nick(uid) -> str:
+    """Just the player's nickname (no @username), HTML-safe — falls back to Telegram name, then a generic word."""
+    e = ANALYTICS.get(str(uid)) or {}
+    return html.escape((e.get("nickname") or e.get("telegram_name") or "").strip() or "Quizzer")
+
 def _token_result_text(out: dict) -> str:
-    """What the player sees. No odds, no hints — the chances are never revealed."""
+    """The WHOLE message the player sees (header included). No odds, no hints, and no tier name — the GIF says it."""
     if not out.get("tier"):
-        return "🥔 <b>بطاطس!</b>\nالمرة دي مفيش جايزة 😂 كمّل حل وجرّب تاني."
-    return (f"{_token_tier(out['tier'])[1]} <b>مبروك!</b> 🎉\n"
+        return f"<b>{TOKEN_EVENT_NAME}</b>\n🥔 <b>بطاطس!</b>\nالمرة دي مفيش جايزة 😂 كمّل حل وجرّب تاني."
+    return (f"<b>{TOKEN_WIN_HEADER}</b>\n"
+            f"<b>CONGRATULATION {_token_nick(out.get('uid'))} 🎉✨</b>\n\n"
             f"كسبت: <b>{_token_reward_text(out['tier'], out['kind'])}</b>\n"
-            f"🆔 رقم الجايزة: <b>#{out['prize_id']}</b>\n{_token_claim_line(out)}")
+            f"{_token_claim_line(out)}\n\n"
+            f"🆔 رقم الجايزة: <b>#{out['prize_id']}</b>")
 
 def _token_claim_line(out: dict) -> str:
     if out.get("kind") == "cash":
         return TOKEN_CLAIM_TEXT
     link = out.get("link")
-    if not link:                                        # preview / trailer: never a real link
-        return "⚡ لينك التفعيل بيظهر هنا للفايز الحقيقي."
-    return f'⚡ <a href="{link}">فعّل اشتراكك دلوقتي</a>\n(اللينك بيشتغل مرة واحدة بس، متبعتوش لحد)'
+    if not link:                                        # should not happen any more (preview makes a real link too)
+        return "تقدر تفعله باللينك ده:\n⚡ (اللينك مش متاح)"
+    return (f'تقدر تفعله باللينك ده:\n⚡ <a href="{link}">فعّل اشتراكك دلوقتي</a>\n'
+            "(اللينك بيشتغل مرة واحدة بس، متبعتوش لحد)")
+
+def _token_preview_out(tier, kind, uid) -> dict:
+    """A fake prize for previews — but with a REAL single-use link for subscriptions, so the tap-to-activate can be tested."""
+    out = {"uid": uid, "tier": tier, "kind": kind if tier else None,
+           "cash": _token_tier(tier)[2] if tier and kind == "cash" else 0, "prize_id": "000"}
+    if tier and kind != "cash":
+        out["link"] = make_prize_link(*TOKEN_SUB_PLAN[tier])
+    return out
+
+# 🎞 GIFs sent with the congratulation — they live in a private channel and are COPIED (no "forwarded from" header).
+# The bot must be a member/admin of that channel. Key = tier key, None = 🥔 potato. Missing/failed gif never blocks the prize.
+TOKEN_GIF_CHAT_ID = -1004447646576
+TOKEN_GIF_MSG_IDS = {None: 7320, "bronze": 7328, "silver": 7330, "gold": 7332}
+
+async def _token_send_gif(context, chat_id: int, tier, reply_to: int | None = None) -> None:
+    mid = TOKEN_GIF_MSG_IDS.get(tier)
+    if not TOKEN_GIF_CHAT_ID or not mid:
+        return
+    try:
+        await context.bot.copy_message(chat_id=chat_id, from_chat_id=TOKEN_GIF_CHAT_ID, message_id=mid,
+                                       reply_to_message_id=reply_to, allow_sending_without_reply=True)
+    except Exception as e:
+        print("TOKEN GIF ERROR:", e)
+
+async def _token_creator_cash_post(context, out: dict) -> None:
+    """After EVERY cash winner the creator (ADMIN_ID) gets the winner's prize GIF with a ready-to-share caption."""
+    try:
+        caption = (f"<blockquote>CONGRATULATION!!</blockquote>\n"
+                   f"فاز <b>{_token_nick(out.get('uid'))}</b> {out['cash']:g} جنية 🤩❤️‍🔥\n"
+                   f"وباقي فالسحب <b>{out['budget_left']:g}</b> جنية 🙈✨")
+        mid = TOKEN_GIF_MSG_IDS.get(out.get("tier"))
+        if TOKEN_GIF_CHAT_ID and mid:
+            await context.bot.copy_message(chat_id=ADMIN_ID, from_chat_id=TOKEN_GIF_CHAT_ID, message_id=mid,
+                                           caption=caption, parse_mode=ParseMode.HTML)
+        else:
+            await context.bot.send_message(ADMIN_ID, caption, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print("TOKEN CREATOR CASH POST ERROR:", e)
+        try:                                              # GIF failed — the caption alone is still useful
+            await context.bot.send_message(ADMIN_ID, caption, parse_mode=ParseMode.HTML)
+        except Exception as e2:
+            print("TOKEN CREATOR CASH POST TEXT ERROR:", e2)
 
 async def _token_reveal(context, chat_id: int, out: dict) -> None:
     """Same code for real winners and /token_preview, so what you see is what students get."""
@@ -7154,7 +7296,8 @@ async def _token_reveal(context, chat_id: int, out: dict) -> None:
             await asyncio.sleep(0.8)
             await m.edit_text(f"<b>{TOKEN_EVENT_NAME}</b>\n{frame}", parse_mode=ParseMode.HTML)
         await asyncio.sleep(0.8)
-        await m.edit_text(f"<b>{TOKEN_EVENT_NAME}</b>\n{_token_result_text(out)}", parse_mode=ParseMode.HTML)
+        await m.edit_text(_token_result_text(out), parse_mode=ParseMode.HTML)
+        await _token_send_gif(context, chat_id, out.get("tier"), reply_to=m.message_id)   # 🎞 the congratulation GIF
     except Exception as e:
         print("TOKEN REVEAL ERROR:", e)
         if not out.get("link"):
@@ -7171,6 +7314,155 @@ async def _token_reveal(context, chat_id: int, out: dict) -> None:
             _token_mark_dirty()
             await _flush_token_if_dirty()
 
+# ── 💬 Quizzy's first-Quizzit dialog ─────────────────────────────
+# The FIRST time a player ever finds a Quizzit, Quizzy talks to them with buttons before the reveal. Each step =
+# (Quizzy's line, (button A, [button B])) — two buttons are just two ways to answer, both lead to the next line.
+# The prize is already rolled when this starts (it waits in TOKEN_STATE["intro_pending"] and survives a restart);
+# the last button runs the normal reveal. TOKEN_STATE["intro"] = players who already met Quizzy (kept across events).
+import html as _tk_html
+TOKEN_QUIZZY_INTRO = (
+    ("... Uhh hey", ("نعم يخويا",)),
+    ("i think i found something ...", ("لقيت أي فيومك الأبيض ده؟", "في حاجة؟")),
+    ("It's like a weird purple ball?? 🔮", ("أعملك أي يعني", "أوف كوره وبنفسجية كمان!")),
+    ("Dont you find it interesting?! its even glowing 🔮", ("أرمي البتاعه دي وبطل نكش",)),
+    ("Nah i think we should open it 🔮", ("هتفتحها بدماغك الناشفه بقا؟",)),
+    ("Ha. Ha. Ha. (Annoyed Quizzy) 🔮", ("طب فيها مدخل مفتاح؟", "ممكن بتفتح بزرار ولا حاجة؟")),
+    ('There IS a button here... it says "Open Quizzit"? 🔮', ("يا مسهل يلا بينا 🙄", "يلا بس أبعد تلاتين متر عني")),
+)
+# 2nd Quizzit ever, and 3rd+ (every one after) — shorter chats, same mechanics
+TOKEN_QUIZZY_DIALOGS = {
+    1: TOKEN_QUIZZY_INTRO,
+    2: (
+        ("Hey look!", ("عايز أي تاني 🫩",)),
+        ("i found one more Qwizot!", ("مش كان أسمها Quizzit؟", "وكمان مبقتش عارف تتكلم")),
+        ("don't worry about it, Let's open it up!", ("Open the Quizzit",)),
+    ),
+    3: (
+        ("I found another Quizzit!", ("Open it",)),
+    ),
+}
+TOKEN_INTRO_CB = "tqz"
+_TOKEN_INTRO_PREVIEW: dict = {}      # admin's /token preview of the dialog — in memory only, never touches the real state
+
+def _token_intro_store(mode: str) -> dict:
+    return TOKEN_STATE.setdefault("intro_pending", {}) if mode == "r" else _TOKEN_INTRO_PREVIEW
+
+def _token_intro_view(pend: dict, mode: str):
+    """-> (text, keyboard|None): the chat so far, Quizzy's current line, and the answer buttons."""
+    e = lambda t: _tk_html.escape(t, quote=False)
+    steps = TOKEN_QUIZZY_DIALOGS[pend.get("d", 1)]
+    lines, step, picks = [f"<b>{TOKEN_EVENT_NAME}</b>", ""], pend["step"], pend["picks"]
+    for j, (say, opts) in enumerate(steps):
+        if j > step:
+            break
+        lines.append(f"<b>Quizzy:</b> {e(say)}")
+        if j < len(picks):
+            lines.append(f"<b>أنت:</b> <i>{e(opts[picks[j]])}</i>")
+            lines.append("")
+    if step >= len(steps):
+        return "\n".join(lines).rstrip(), None
+    B = InlineKeyboardButton
+    kb = InlineKeyboardMarkup([[B(o, callback_data=f"{TOKEN_INTRO_CB}:{mode}:{step}:{k}")] for k, o in enumerate(steps[step][1])])
+    return "\n".join(lines).rstrip(), kb
+
+async def _token_intro_start(context, chat_id: int, out: dict, mode: str = "r", d: int = 1) -> None:
+    pend = {"out": out, "step": 0, "picks": [], "d": d}
+    store, key = _token_intro_store(mode), str(chat_id)
+    store[key] = pend                                       # claimed BEFORE the await so a second Quizzit queues behind it
+    try:
+        text, kb = _token_intro_view(pend, mode)
+        await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        store.pop(key, None)
+        for o in pend.get("next") or []:                    # anything that queued behind us still gets its reveal
+            _spawn_bg(_token_reveal(context, chat_id, o))
+        raise
+    if mode == "r":
+        _token_mark_dirty()
+        await _flush_token_if_dirty()
+
+async def _token_deliver(context, user_id: int, out: dict) -> None:
+    """A real Quizzit → Quizzy's dialog (1st ever / 2nd / 3rd+), then the reveal. If a dialog is already open for this
+    player the new Quizzit waits in its queue. Never loses the prize."""
+    try:
+        cur = TOKEN_STATE.setdefault("intro_pending", {}).get(str(user_id))
+        if cur is not None:
+            cur.setdefault("next", []).append(out)
+            _token_mark_dirty()
+            return
+        intro, intro2 = TOKEN_STATE.setdefault("intro", []), TOKEN_STATE.setdefault("intro2", [])
+        if user_id not in intro:                       # 1st Quizzit ever
+            intro.append(user_id); d = 1
+        elif user_id not in intro2:                    # 2nd
+            intro2.append(user_id); d = 2
+        else:                                          # 3rd and every one after
+            d = 3
+        _token_mark_dirty()
+        await _token_intro_start(context, user_id, out, "r", d)
+        return
+    except Exception as e:
+        print("TOKEN INTRO ERROR:", e)                      # dialog failed → fall back to the normal reveal
+    await _token_reveal(context, user_id, out)
+
+async def _token_reveal_then_next(context, chat_id: int, pend: dict, mode: str) -> None:
+    await _token_reveal(context, chat_id, pend["out"])
+    if mode == "r":
+        for o in pend.get("next") or []:                    # Quizzits that were found while this dialog was open
+            await _token_deliver(context, chat_id, o)
+
+# ── 🎯 event runs: Quizzits found during a ranked /event run wait here until the run is finished
+def _token_hold(uid: int, out: dict) -> None:
+    TOKEN_STATE.setdefault("event_hold", {}).setdefault(str(uid), []).append({"t": time.time(), "out": out})
+    _token_mark_dirty()
+
+async def _token_release_held(context, uid: int) -> None:
+    ents = (TOKEN_STATE.get("event_hold") or {}).pop(str(uid), None)
+    if not ents:
+        return
+    _token_mark_dirty()
+    try:
+        for e in ents:
+            await _token_deliver(context, uid, e["out"])
+        await _flush_token_if_dirty()
+    except Exception as ex:
+        print("TOKEN RELEASE ERROR:", ex)
+
+async def token_intro_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try:
+        _, mode, step_s, k_s = (q.data or "").split(":")
+        step, k = int(step_s), int(k_s)
+        store, key = _token_intro_store(mode), str(q.from_user.id)
+        pend = store.get(key)
+        steps = TOKEN_QUIZZY_DIALOGS.get((pend or {}).get("d", 1), TOKEN_QUIZZY_INTRO)
+        if (not pend or pend["step"] != step or step >= len(steps)
+                or not 0 <= k < len(steps[step][1])):
+            await q.answer()                                # old / double tap
+            if not pend:
+                try: await q.edit_message_reply_markup(reply_markup=None)
+                except Exception: pass
+            return
+        pend["picks"].append(k); pend["step"] = step + 1    # no await above → two fast taps can't both pass
+        done = pend["step"] >= len(steps)
+        if done:
+            store.pop(key, None)
+        if mode == "r":
+            _token_mark_dirty()
+        text, kb = _token_intro_view(pend, mode)
+        await q.answer()
+        try:
+            await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+        if done:
+            _spawn_bg(_token_reveal_then_next(context, q.message.chat_id, pend, mode))
+        if mode == "r":
+            await _flush_token_if_dirty()
+    except Exception as e:
+        print("TOKEN INTRO CB ERROR:", e)
+    raise ApplicationHandlerStop
+
 def _token_gtag(grp: str) -> str:
     return TOKEN_GROUPS.get(grp, {}).get("label", grp.upper())
 
@@ -7184,7 +7476,7 @@ def _token_status_text() -> str:
     for grp, pool in st["pools"].items():
         lines.append(f"\n<b>{_token_gtag(grp)}</b> · 💼 {pool['budget_left']:g} / {pool['budget']:g} جنيه · 💠 {pool['tokens']} · ✅ {pool['counted']}")
         if st["active"] and pool.get("cash_out"):
-            lines.append(f"💸 كاش {_token_gtag(grp)} خلص — اشتراكات بس")
+            lines.append(f"💸 كاش {_token_gtag(grp)} خلص — اشتراكات بس" if pool["budget"] else f"⭐ {_token_gtag(grp)} اشتراكات بس (مفيش كاش)")
         if st["active"]:
             bm, bh, _a, _b = _token_brake(time.time(), grp)
             lines.append(f"🚦 ×{bm:.2f} · {bh:.0f} إجابة/ساعة")
@@ -7204,8 +7496,8 @@ async def _token_notify_admin(context, text: str, kb=None) -> None:
     except Exception as e:
         print("TOKEN ADMIN NOTIFY ERROR:", e)
 
-# 🔹 / 🟥🟨🟩🟦🟪 — shown at the start of every question while the event runs
-TOKEN_GRADE_EMOJI = ("🟥", "🟨", "🟩", "🟦", "🟪")
+# 🔸 / 🔴🟡🟢🔵🟣 — shown at the start of every question while the event runs
+TOKEN_GRADE_EMOJI = ("🔴", "🟡", "🟢", "🔵", "🟣")
 
 def _token_grade(p: float, grp: str = "mfm") -> str:
     """Colour of a player's chance relative to THEIR pool's own curve, so MNU's colours look exactly like MFM's."""
@@ -7213,25 +7505,25 @@ def _token_grade(p: float, grp: str = "mfm") -> str:
     cuts = [g["p0"] + g["k"] * n for n in g["grade_n"]]
     return TOKEN_GRADE_EMOJI[sum(1 for c in cuts if p >= c)]
 
-def _token_badge(user_id: int, qkey: str | None) -> str:
-    """'' when the event is off · '🔹 ' when this player already used the question · else the colour of their chance."""
+def _token_badge(user_id: int, qkey: str | None, boost: float = 1.0) -> str:
+    """'' when the event is off · '🔸 ' when this player already used the question · else the colour of their chance."""
     try:
         st = TOKEN_STATE
         if not st["active"] or not qkey:
             return ""
         if (_tk_zlib.crc32(qkey.encode("utf-8")) & 0xFFFFFFFF) in TOKEN_SEEN.get(user_id, ()):
-            return "🔹 "
+            return "🔸 "
         grp = _token_group(user_id)
         u = st["users"].get(str(user_id)) or {}
         s = u["s"] if "s" in u else u.get("n", 0) * TOKEN_GROUPS[grp]["k"]
-        p = _token_chance(s, grp) * _token_brake(time.time(), grp)[0] ** TOKEN_GRADE_BRAKE_EXP   # softened, so the colour still changes during a surge
+        p = min(1.0, _token_chance(s, grp) * boost) * _token_brake(time.time(), grp)[0] ** TOKEN_GRADE_BRAKE_EXP   # softened, so the colour still changes during a surge
         return _token_grade(p, grp) + " "
     except Exception as e:
         print("TOKEN BADGE ERROR:", e)
         return ""
 
 def _token_lecture_finished(user_id: int, lr_key: str) -> None:
-    """Called when a user really finishes a lecture (not a retake) — during the event that marks the lecture 🔹."""
+    """Called when a user really finishes a lecture (not a retake) — during the event that marks the lecture 🔸."""
     if TOKEN_STATE["active"]:
         lst = TOKEN_STATE.setdefault("lecs", {}).setdefault(str(user_id), [])
         if lr_key not in lst:
@@ -7239,24 +7531,29 @@ def _token_lecture_finished(user_id: int, lr_key: str) -> None:
             _token_mark_dirty()
 
 def _token_lec_mark(user_id: int, lr_key: str) -> str:
-    """'🔹' next to a lecture this user finished while the event is running, else ''."""
-    return "🔹" if TOKEN_STATE["active"] and lr_key in (TOKEN_STATE.get("lecs", {}).get(str(user_id)) or ()) else ""
+    """'🔸' next to a lecture this user finished while the event is running, else ''."""
+    return "🔸" if TOKEN_STATE["active"] and lr_key in (TOKEN_STATE.get("lecs", {}).get(str(user_id)) or ()) else ""
 
-async def _token_after_answer(context, user_id: int, qkey: str | None, is_correct: bool) -> None:
+async def _token_after_answer(context, user_id: int, qkey: str | None, is_correct: bool, event: bool = False) -> None:
     """Hook: call after EVERY answer (right, wrong or timed out). Never raises — a bug here must not break anyone's quiz."""
     try:
         if not TOKEN_STATE["active"] or not qkey or is_banned(user_id):
             return
-        out = _token_roll(user_id, qkey, correct=is_correct)
+        out = _token_roll(user_id, qkey, correct=is_correct, boost=TOKEN_EVENT_BOOST if event else 1.0)
         if out is None:
             return
-        _spawn_bg(_token_reveal(context, user_id, out))
+        if event:
+            _token_hold(user_id, out)        # 🎯 found during an event run: shown only after the run is finished
+        else:
+            _spawn_bg(_token_deliver(context, user_id, out))
         tag = _token_gtag(out["grp"])
         if out["tier"]:
             nm = _token_name(user_id)
             await _token_notify_admin(context,
                 f"💠 <b>Prize #{out['prize_id']}</b> · {tag}\n{nm} (<code>{user_id}</code>)\n"
                 f"{_token_tier(out['tier'])[1]} — {_token_reward_text(out['tier'], out['kind'])}\n💼 ميزانية {tag} المتبقية: <b>{out['budget_left']:g}</b>")
+            if out.get("kind") == "cash":
+                await _token_creator_cash_post(context, out)   # 🎞 prize GIF + caption, for every cash winner
         if out.get("cash_out"):
             await _token_notify_admin(context, f"💸 <b>كاش {tag} خلص!</b> الميزانية بقت أقل من {TOKEN_MIN_CASH} جنيه.\n"
                 f"الـ Event لسه شغال وبيدّي <b>اشتراكات بس</b> لـ {tag} — اقفله لما تحب.\n\n" + _token_status_text(), _token_end_kb())
@@ -7267,7 +7564,9 @@ async def _token_after_answer(context, user_id: int, qkey: str | None, is_correc
 async def _token_do_start(context, mfm_budget: float, days: float, mnu_budget: float | None = None) -> None:
     """Wipes any old event and starts a fresh one (two separate pools)."""
     mnu_budget = TOKEN_MNU_DEFAULT_BUDGET if mnu_budget is None else mnu_budget
+    _intro_keep, _intro2_keep = list(TOKEN_STATE.get("intro") or []), list(TOKEN_STATE.get("intro2") or [])   # who already met Quizzy / saw the 2nd chat: kept across events
     TOKEN_STATE.clear(); TOKEN_STATE.update(_token_blank_state()); TOKEN_SEEN.clear()
+    TOKEN_STATE["intro"], TOKEN_STATE["intro2"] = _intro_keep, _intro2_keep
     TOKEN_STATE.update(active=True, started_at=time.time(), target_days=float(days))
     for grp, b in (("mfm", mfm_budget), ("mnu", mnu_budget)):
         TOKEN_STATE["pools"][grp] = _token_blank_pool(b)
@@ -7283,7 +7582,7 @@ async def _token_do_end(context) -> None:
 
 # ── commands (creator only) ─────────────────────────────────────
 async def token_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/token_start [mfm_budget] [days] [mnu_budget] — defaults 75 / 6 / 25. Add 'new' to wipe an old event's winners."""
+    """/token_start [mfm_budget] [days] [mnu_budget] — defaults 100 / 3 / 0. Add 'new' to wipe an old event's winners."""
     if not is_creator(update):
         await update.message.reply_text(MSG_ADMIN_ONLY); return
     st, args = TOKEN_STATE, [a.lower() for a in (context.args or [])]
@@ -7320,15 +7619,74 @@ async def token_preview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_creator(update):
         await update.message.reply_text(MSG_ADMIN_ONLY); return
     args = [a.lower() for a in (context.args or [])]
+    if "all" in args or "tour" in args:
+        _spawn_bg(_token_preview_tour(context, update.effective_chat.id))
+        return
     tier = next((a for a in args if a in {t[0] for t in TOKEN_TIERS}), None)
     if not tier and "potato" not in args:
         tier = random.choice([t[0] for t in TOKEN_TIERS] + [None])
     kind = "cash" if "cash" in args else "sub" if "sub" in args else random.choice(["cash", "sub"])
-    out = {"tier": tier, "kind": kind if tier else None, "cash": _token_tier(tier)[2] if tier and kind == "cash" else 0, "prize_id": "000"}
+    out = _token_preview_out(tier, kind, update.effective_chat.id)
     await update.message.reply_text("🎬 <b>Preview</b> — بيانات وهمية، مفيش حاجة بتتحفظ أو بتتخصم.\n"
-                                    "<i>/token_preview gold cash · silver sub · potato</i>", parse_mode=ParseMode.HTML)
+                                    "<i>/token_preview gold cash · silver sub · potato · <b>all</b> (كل اللي اللاعب بيشوفه)</i>", parse_mode=ParseMode.HTML)
     await _token_reveal(context, update.effective_chat.id, out)
 
+
+
+# ── 🎞 /token_preview all — a guided tour of EVERYTHING a player sees during the event ──
+_TOKEN_TOUR_BUSY: set = set()
+TOKEN_TOUR_BADGES = (("🔴 ", "فرصة قليلة"), ("🟡 ", "فرصة متوسطة"), ("🟢 ", "فرصة كويسة"), ("🔵 ", "فرصة عالية"), ("🟣 ", "أعلى فرصة"), ("🔸 ", "اتحل قبل كده — مفيش Quizzit منه"))
+TOKEN_TOUR_RESULTS = ((None, None, "🥔 بطاطس"), ("bronze", "cash", "🥉 Bronze — كاش"), ("bronze", "sub", "🥉 Bronze — اشتراك"),
+                      ("silver", "cash", "🥈 Silver — كاش"), ("silver", "sub", "🥈 Silver — اشتراك"),
+                      ("gold", "cash", "🥇 Gold — كاش"), ("gold", "sub", "🥇 Gold — اشتراك"))
+
+async def _token_preview_tour(context, chat_id: int) -> None:
+    """Sends, in order, exactly what a player sees: the question badges (real quiz polls built by the real code), the lecture
+    list marks, and every possible Quizzit reveal. Fake data — nothing is saved, deducted or counted."""
+    if chat_id in _TOKEN_TOUR_BUSY:
+        return
+    _TOKEN_TOUR_BUSY.add(chat_id)
+    B = InlineKeyboardButton
+    try:
+        async def say(text, **kw):
+            return await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kw)
+        await say(f"🎞 <b>Preview كامل — {TOKEN_EVENT_NAME}</b>\nبيانات وهمية: مفيش حاجة بتتحفظ أو بتتخصم أو بتتحسب.\n\n"
+                  "① شكل الأسئلة  ·  ② قايمة المحاضرات  ·  ③ كل نتايج الـ Quizzit")
+        await asyncio.sleep(1.5)
+        # ① the badge in front of every question (polls built with the real numbering/cleaning code)
+        await say("① <b>شكل السؤال</b> — الرمز في أوله بيقول فرصة اللاعب في Quizzit:\n"
+                  "🔴 → 🟡 → 🟢 → 🔵 → 🟣 (الأحمر الأقل، البنفسجي الأعلى)\n🔸 = السؤال ده اتحل قبل كده\n"
+                  "<i>(الرقم المكتوب جوه نص السؤال بيتشال، وبيفضل رقم البوت بس)</i>")
+        for i, (badge, label) in enumerate(TOKEN_TOUR_BADGES, 1):
+            try:
+                await context.bot.send_poll(chat_id, _numbered_question(f"{i}) {i}) عينة سؤال — {label}", i, badge),
+                                            ["الاختيار أ", "الاختيار ب"], type="quiz", correct_option_id=0, is_anonymous=True)
+            except Exception as e:
+                print("TOKEN TOUR POLL ERROR:", e)
+            await asyncio.sleep(0.7)
+        await asyncio.sleep(1.0)
+        # ② lecture list marks
+        await say("② <b>قايمة المحاضرات</b>\n▫️ لسه ما خلصتهاش · ✅ خلصتها قبل الـ Event (وممكن تعيدها وتتحسب) · ✅🔸 خلصتها أثناء الـ Event",
+                  reply_markup=InlineKeyboardMarkup([[B("Lecture 1: Pituitary", callback_data=f"{TOKEN_CB}:noop")],
+                                                     [B("✅ Lecture 2: Thyroid", callback_data=f"{TOKEN_CB}:noop")],
+                                                     [B("✅🔸 Lecture 3: Adrenal", callback_data=f"{TOKEN_CB}:noop")]]))
+        await asyncio.sleep(1.5)
+        # ③ every Quizzit result, with the real reveal animation
+        await say("③ <b>نتايج الـ Quizzit</b> — الأنيميشن والنص بالظبط زي ما الطلبة بيشوفوه:")
+        for tier, kind, label in TOKEN_TOUR_RESULTS:
+            await asyncio.sleep(0.8)
+            await say(f"↓ <i>{label}</i>")
+            out = _token_preview_out(tier, kind, chat_id)
+            await _token_reveal(context, chat_id, out)
+            await asyncio.sleep(1.0)
+        await say("✅ <b>ده كل اللي اللاعب بيشوفه.</b>\n"
+                  "اللاعب <b>مبيشوفش أبداً</b>: النسب، فرق MFM / MNU، الفرامل، الميزانية.\n"
+                  "الفايز بالاشتراك بيستلم <b>لينك تفعيل حقيقي</b> — وفي الـ Preview كمان اللينكات حقيقية (مرة واحدة) عشان تجرّبها.",
+                  reply_markup=_token_back_kb())
+    except Exception as e:
+        print("TOKEN TOUR ERROR:", e)
+    finally:
+        _TOKEN_TOUR_BUSY.discard(chat_id)
 
 # ── 🎞 /tokentrailer — a one-shot teaser that types itself out after the NEXT question you answer ──
 TOKEN_TRAILER_TEXT     = "...Hey uhh"
@@ -7419,7 +7777,7 @@ async def token_trailer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── 🎛 dashboard: /token — everything above as buttons ──────────
 TOKEN_CB = "tok"
 TOKEN_WIN_PAGE = 8
-TOKEN_START_PRESETS = ((50, 15), (75, 25), (100, 35), (150, 50))   # (MFM pounds, MNU pounds)
+TOKEN_START_PRESETS = ((50, 0), (75, 0), (100, 0), (150, 0))   # (MFM pounds, MNU pounds)
 
 def _tk_bar(frac: float, n: int = 10) -> str:
     k = round(max(0.0, min(1.0, frac)) * n)
@@ -7462,12 +7820,15 @@ def _token_pool_block(grp: str) -> list:
     lines = [f"━━ <b>{_token_gtag(grp)}</b> ━━",
              f"💼 {_tk_bar(pool['budget_left'] / pool['budget'] if pool['budget'] else 0)} <b>{pool['budget_left']:g}</b> / {pool['budget']:g} جنيه (صُرف {spent:g})"]
     if st["active"] and pool.get("cash_out"):
-        lines.append("💸 <b>الكاش خلص — اشتراكات بس.</b>")
+        lines.append("💸 <b>الكاش خلص — اشتراكات بس.</b>" if pool["budget"] else "⭐ <b>اشتراكات بس (مفيش كاش).</b>")
     if st["active"]:
         bm, bh, _a, _b = _token_brake(time.time(), grp)
         lines.append(f"🚦 ×{bm:.2f} · {bh:.0f} إجابة/ساعة"
                      + (" — بنأجّل جزء من الـ Quizzits" if bm < 0.95 else "")
                      + (f" · اتأجّل {pool.get('held', 0)}" if pool.get("held") else ""))
+    if st["active"] and TOKEN_GROUPS[grp].get("dyn") and pool["budget"] and not pool.get("cash_out"):
+        _dm, _ = _token_dyn_get(time.time(), grp)
+        lines.append(f"🎚 فرصة الجوايز ×{_dm:.2f} (بتتظبط لوحدها) · باقي {pool['budget_left']:g} جنيه في {_token_dyn_hours_left(time.time()):.0f} ساعة")
     lines.append(f"💠 Quizzits <b>{pool['tokens']}</b> · ✅ إجابات <b>{pool['counted']}</b> · 👥 <b>{players}</b>"
                  + (f" · 📊 {pool['counted'] / pool['tokens']:.0f} إجابة/Quizzit" if pool["tokens"] else ""))
     lines.append(f"🏆 <b>{len(pr)}</b> — " + " ".join(f"{t[1].split()[0]}{by[t[0]]}" for t in TOKEN_TIERS)
@@ -7571,7 +7932,8 @@ def _token_odds_view() -> tuple:
                          + " ".join(f"{e}{x * 100:.2f}%" for e, x in zip(em, o)) + f" · 🥔 {100 - sum(o) * 100:.2f}%")
         lines.append(f"💰/⭐ كاش <b>{g['cash_share'] * 100:g}%</b> · اشتراك <b>{100 - g['cash_share'] * 100:g}%</b>"
                      f" · 🚦 فرامل: ساعة فوق <b>{g['peak']:g}×</b> الطبيعي أو يوم فوق <b>{g['tol']:g}×</b> الخطة (~{g['expected']}/يوم) · أقل ×{g['bmin']:g}\n")
-    lines += ["🎁 " + " · ".join(f"{t[1]}: {t[2]} جنيه / {t[4]}" for t in TOKEN_TIERS),
+    lines += [f"🎯 Event runs: فرصة الـ Quizzit ×{TOKEN_EVENT_BOOST:g} — والـ Quizzits بتظهر بعد ما اللاعب يخلّص الـ Event",
+              "🎁 " + " · ".join(f"{t[1]}: {t[2]} جنيه / {t[4]}" for t in TOKEN_TIERS),
               f"🔒 كاش واحد بس لكل لاعب · حد أقصى {TOKEN_MAX_WINS_PER_USER or '∞'} جوايز للاعب · كل سؤال بيتحسب مرة واحدة (صح أو غلط)",
               f"💸 لما ميزانية أي Pool تقل عن {TOKEN_MIN_CASH} جنيه الكاش بيقف وبتوصلك رسالة (وتذكير كل {TOKEN_REMIND_HOURS} ساعة) — الاشتراكات بتكمل لحد ما تقفل الـ Event بنفسك",
               "💾 Backup: " + ("✅ شغال" if TOKEN_EVENT_GROUP_ID else "⚠️ مش متفعّل (TOKEN_EVENT_GROUP_ID = 0) — الداتا على الملف المحلي بس")]
@@ -7579,7 +7941,9 @@ def _token_odds_view() -> tuple:
 
 def _token_preview_menu_kb() -> InlineKeyboardMarkup:
     B = InlineKeyboardButton
-    rows = [[B("🎲 Random", callback_data=f"{TOKEN_CB}:pv:rand:-"), B("🥔 Potato", callback_data=f"{TOKEN_CB}:pv:potato:-")]]
+    rows = [[B("🎞 كل اللي اللاعب بيشوفه (Full tour)", callback_data=f"{TOKEN_CB}:pvall")],
+            [B("💬 Quizzy: 1st", callback_data=f"{TOKEN_CB}:pvq:1"), B("💬 2nd", callback_data=f"{TOKEN_CB}:pvq:2"), B("💬 3rd+", callback_data=f"{TOKEN_CB}:pvq:3")],
+            [B("🎲 Random", callback_data=f"{TOKEN_CB}:pv:rand:-"), B("🥔 Potato", callback_data=f"{TOKEN_CB}:pv:potato:-")]]
     for t in TOKEN_TIERS:
         rows.append([B(f"{t[1]} 💰", callback_data=f"{TOKEN_CB}:pv:{t[0]}:cash"), B(f"{t[1]} ⭐", callback_data=f"{TOKEN_CB}:pv:{t[0]}:sub")])
     return _token_back_kb(rows)
@@ -7687,13 +8051,23 @@ async def _token_cb_inner(update: Update, context: ContextTypes.DEFAULT_TYPE, q)
         await q.answer()
         await _token_show(q, "🎬 <b>Preview</b> — نفس الـ reveal اللي الطلبة بيشوفوه، بيانات وهمية ومفيش حاجة بتتخصم.\nاختار نتيجة:",
                           _token_preview_menu_kb())
+    elif act == "pvq":
+        await q.answer("💬")
+        try:
+            d = int(parts[2]) if len(parts) > 2 and parts[2] in ("1", "2", "3") else 1
+            await _token_intro_start(context, q.message.chat_id, _token_preview_out("gold", "sub", q.message.chat_id), "p", d)
+        except Exception as e:
+            print("TOKEN INTRO PREVIEW ERROR:", e)
+    elif act == "pvall":
+        await q.answer("🎞 بدأ الـ Preview الكامل")
+        _spawn_bg(_token_preview_tour(context, q.message.chat_id))
     elif act == "pv":
         tier, kind = parts[2], parts[3]
         if tier == "rand":
             tier = random.choice([t[0] for t in TOKEN_TIERS] + [None]); kind = random.choice(["cash", "sub"])
         elif tier == "potato":
             tier = None
-        out = {"tier": tier, "kind": kind if tier else None, "cash": _token_tier(tier)[2] if tier and kind == "cash" else 0, "prize_id": "000"}
+        out = _token_preview_out(tier, kind, q.message.chat_id)
         await q.answer("🎬")
         _spawn_bg(_token_reveal(context, q.message.chat_id, out))
     else:
@@ -8843,7 +9217,7 @@ def _numbered_question(question: str, number: int, badge: str = "") -> str:
     prefix) if the combination would exceed Telegram's poll question
     limit — only ever triggers for a question already sitting right at
     that cap, since the prefix only adds a few characters."""
-    return _prefixed_question(question, f"{badge}{number}) ")   # badge = 🔹 / 🟥..🟪 from the Quizzits Hunt ("" when off)
+    return _prefixed_question(question, f"{badge}{number}) ")   # badge = 🔸 / 🔴..🟣 from the Quizzits Hunt ("" when off)
 
 def options_too_long(options: list) -> bool:
     """Check if any single option exceeds Telegram's 100-char option limit."""
@@ -10658,7 +11032,7 @@ async def _finish_lecture_session(context: ContextTypes.DEFAULT_TYPE, user_id: i
             wrong_mids=session.get("wrong_mids", []), upto=session.get("served_upto"),
         )
         await backup_lecture_results_to_channel(context)
-        _token_lecture_finished(user_id, _lr_key(year, session["lecture_key"]))   # 🔹 Quizzits Hunt
+        _token_lecture_finished(user_id, _lr_key(year, session["lecture_key"]))   # 🔸 Quizzits Hunt
         user_entry = _get_entry(user_id)
         user_entry["lectures_completed"] = user_entry.get("lectures_completed", 0) + 1
         _stat_lecture_finished(user_id)
@@ -14057,16 +14431,17 @@ async def _event_send_next(context, user_id: int, s: dict) -> bool:
         ev_options, ev_correct = list(q["options"]), q["correct"]
         if get_randomize_enabled(user_id):
             ev_options, ev_correct, _ = _shuffle_poll_options(q["options"], q["correct"])
+        _ev_badge = "" if (s.get("custom") or s.get("practice")) else _token_badge(user_id, _token_qkey_from_q(q), TOKEN_EVENT_BOOST)   # 🔎 colour/🔸
         _deferred = s.get("grading") == "end"   # 🏁 graded once at the end: a plain poll that only records the vote
         if _deferred:
             kwargs = dict(
-                chat_id=user_id, question=_numbered_question(q["question"], s["delivered"]),
+                chat_id=user_id, question=_numbered_question(q["question"], s["delivered"], _ev_badge),
                 options=ev_options, type="regular", allows_multiple_answers=False, is_anonymous=False,
                 api_kwargs={"allows_revoting": False},   # one vote per question, can't be changed (merged with the description below)
             )
         else:
             kwargs = dict(
-                chat_id=user_id, question=_numbered_question(q["question"], s["delivered"]),
+                chat_id=user_id, question=_numbered_question(q["question"], s["delivered"], _ev_badge),
                 options=ev_options, type="quiz", correct_option_id=ev_correct,
                 is_anonymous=False, explanation=(q.get("explanation") or None),
             )
@@ -14125,6 +14500,7 @@ async def _event_advance(context, user_id: int, s: dict, is_correct: bool, chose
     if is_correct:
         s["correct"] += 1
     ev = _event_of(s)
+    await _token_after_answer(context, user_id, _event_token_key(s, ev), is_correct, event=True)   # 🔎 ×2 chance, revealed after the run
     if not ev or not ev.get("live"):
         EVENT_SESSIONS.pop(user_id, None)
         try:
@@ -14218,6 +14594,13 @@ def _event_of(s: dict):
     event dict in s["ev"]; a normal event run looks it up by id."""
     return s.get("ev") or EVENTS.get(s.get("eid"))
 
+def _event_token_key(s: dict, ev) -> str | None:
+    """🔎 Quizzits Hunt key of the question in flight — only for ranked event runs (not Custom Quiz, not practice)."""
+    if not ev or s.get("custom") or s.get("practice") or not isinstance(s.get("current_q"), int):
+        return None
+    q = next((x for x in ev.get("questions") or [] if x.get("id") == s["current_q"]), None)
+    return _token_qkey_from_q(q) if q else None
+
 def _event_polls_left(s: dict) -> bool:
     return any(not isinstance(x, dict) for x in s.get("queue", []))
 
@@ -14295,6 +14678,12 @@ def _event_stats_text(name: str, correct: int, answered: int, total: int, durati
     )
 
 async def _event_finish(context, user_id: int, s: dict, ev: dict) -> None:
+    try:
+        await _event_finish_inner(context, user_id, s, ev)
+    finally:
+        await _token_release_held(context, user_id)     # 🔎 Quizzits found during the run appear now, after the results
+
+async def _event_finish_inner(context, user_id: int, s: dict, ev: dict) -> None:
     EVENT_SESSIONS.pop(user_id, None)
     custom = bool(s.get("custom"))
     practice = bool(s.get("practice"))   # a retry / mistakes run: never ranked, never locked
@@ -28436,6 +28825,7 @@ app.add_handler(CommandHandler("token",            token_dashboard_cmd))
 app.add_handler(CommandHandler("prize_link",       prize_link_cmd))
 app.add_handler(CommandHandler("tokentrailer",     token_trailer_cmd))
 app.add_handler(CallbackQueryHandler(token_cb, pattern=r"^tok:"), group=-1)
+app.add_handler(CallbackQueryHandler(token_intro_cb, pattern=r"^tqz:"), group=-1)
 app.add_handler(CommandHandler("reply",            reply_cmd))
 app.add_handler(CallbackQueryHandler(reply_cb, pattern=r"^rpl:"), group=-1)
 app.add_handler(CallbackQueryHandler(_event_group_ready_cb, pattern=r"^evgrd:"), group=-6)   # LET'S GO: anyone in the group, before every gate
