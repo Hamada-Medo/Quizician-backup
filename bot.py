@@ -7033,9 +7033,9 @@ def _token_cash_per_answer(grp: str, mult: float) -> float:
     Renewal maths over the potato streak: expected cash and expected Quizzits per prize cycle, divided by answers per Quizzit."""
     g, reach, length, reward = TOKEN_GROUPS[grp], 1.0, 0.0, 0.0
     for k in range(0, 400):
-        o = _token_odds(k, grp, mult)
+        o = _token_odds(k, grp, 1.0)                     # prize odds are NOT scaled by the pacing any more (only who gets CASH is)
         length += reach
-        reward += reach * sum(x * t[2] for x, t in zip(o, TOKEN_TIERS)) * g["cash_share"]
+        reward += reach * sum(x * t[2] for x, t in zip(o, TOKEN_TIERS)) * min(1.0, g["cash_share"] * mult)
         reach *= 1.0 - sum(o)
         if reach < 1e-9:
             break
@@ -7106,8 +7106,10 @@ def _token_odds(pot: int, grp: str = "mfm", mult: float = 1.0) -> list:
 
 def _token_pick(budget_left: float, cash_allowed: bool, pot: int = 0, grp: str = "mfm", rng=random.random, mult: float = 1.0):
     """-> (tier_key|None, kind 'cash'|'sub'|None, cash). None tier = 🥔."""
-    r, acc, share = rng(), 0.0, TOKEN_GROUPS[grp]["cash_share"]
-    for (key, _label, cash, _base, _sub, _step), odds in zip(TOKEN_TIERS, _token_odds(pot, grp, mult)):
+    # `mult` (🎚 pacing) only scales how many prizes are paid as CASH; the prize odds themselves are never throttled, so
+    # players keep winning at the full configured rate and the budget is protected by turning cash into subscriptions.
+    r, acc, share = rng(), 0.0, min(1.0, TOKEN_GROUPS[grp]["cash_share"] * mult)
+    for (key, _label, cash, _base, _sub, _step), odds in zip(TOKEN_TIERS, _token_odds(pot, grp, 1.0)):
         acc += odds
         if r < acc:
             if cash_allowed and cash <= budget_left and rng() < share:
@@ -7173,7 +7175,7 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
     u["tokens"] += 1
     pool["tokens"] += 1
     pot = u["pot"]
-    dyn = _token_dyn_mult(now, grp, brake)               # 🎚 prize-odds multiplier that keeps the pool on schedule
+    dyn = _token_dyn_mult(now, grp, brake)               # 🎚 cash-share multiplier that keeps the pool's cash on schedule (prize odds are not throttled)
     tier, kind, cash = _token_pick(pool["budget_left"], not u["cash"], pot, grp, rng, dyn)
     capped = bool(tier and TOKEN_MAX_WINS_PER_USER and u["wins"] >= TOKEN_MAX_WINS_PER_USER)
     if capped:
@@ -8131,7 +8133,7 @@ def _token_pool_block(grp: str) -> list:
                      + (f" · اتأجّل {pool.get('held', 0)}" if pool.get("held") else ""))
     if st["active"] and TOKEN_GROUPS[grp].get("dyn") and pool["budget"] and not pool.get("cash_out"):
         _dm, _ = _token_dyn_get(time.time(), grp)
-        lines.append(f"🎚 فرصة الجوايز ×{_dm:.2f} (بتتظبط لوحدها) · باقي {pool['budget_left']:g} جنيه في {_token_dyn_hours_left(time.time()):.0f} ساعة")
+        lines.append(f"🎚 نسبة الكاش من الجوايز ×{_dm:.2f} (بتتظبط لوحدها) · باقي {pool['budget_left']:g} جنيه في {_token_dyn_hours_left(time.time()):.0f} ساعة")
     lines.append(f"💠 Quizzits <b>{pool['tokens']}</b> · ✅ إجابات <b>{pool['counted']}</b> · 👥 <b>{players}</b>"
                  + (f" · 📊 {pool['counted'] / pool['tokens']:.0f} إجابة/Quizzit" if pool["tokens"] else ""))
     lines.append(f"🏆 <b>{len(pr)}</b> — " + " ".join(f"{t[1].split()[0]}{by[t[0]]}" for t in TOKEN_TIERS)
