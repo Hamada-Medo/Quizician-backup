@@ -6757,7 +6757,7 @@ async def restore_report_threads_from_channel(app) -> str:
 #
 #   /token                         creator: the dashboard (everything below as buttons)
 #   /token_start [mfm] [days] [mnu]   creator: start (defaults: MFM 100 pounds, ~3 days, MNU 0 pounds = subscriptions only)
-#   /token_end · /token_status · /token_preview [tier] [cash|sub]
+#   /token_end · /token_status · /token_preview [tier] [cash|sub] · /token_preview creator [tier] [cash|sub] (what YOU receive)
 #
 # Two SEPARATE pools — MFM and MNU — each with its own budget, traffic brake, odds and cash/subscription split
 # (see TOKEN_GROUPS). MNU's finals-night peaks can never touch MFM's money or MFM's brake. Which pool a player is in
@@ -7359,9 +7359,10 @@ def _token_rich_result_html(out: dict) -> str:
             f"{claim}"
             f"<p>🆔 رقم الجايزة: <b>#{out['prize_id']}</b></p>")
 
-async def _token_creator_cash_post(context, out: dict) -> None:
+async def _token_creator_cash_post(context, out: dict, to: int | None = None) -> None:
     """After EVERY cash winner the creator (ADMIN_ID) gets ONE message — the prize GIF + the announcement — ready to be
     posted in the announcements channel: no private details, and the "what's left" line is there to make everybody hurry."""
+    to = to or ADMIN_ID
     nick, cash, left = _token_nick(out.get("uid")), f"{out['cash']:g}", f"{out['budget_left']:g}"
     rich = (f"<blockquote><b>{TOKEN_WIN_HEADER}</b></blockquote><h1>CONGRATULATION!!</h1>"
             f"<p>فاز <b>{nick}</b> {cash} جنية 🤩❤️‍🔥<br>وباقي فالسحب <b>{left}</b> جنية 🙈✨</p>")
@@ -7369,11 +7370,11 @@ async def _token_creator_cash_post(context, out: dict) -> None:
                f"فاز <b>{nick}</b> {cash} جنية 🤩❤️‍🔥\n"
                f"وباقي فالسحب <b>{left}</b> جنية 🙈✨")
     try:
-        if await _token_send_rich(context, ADMIN_ID, out.get("tier"), rich):
+        if await _token_send_rich(context, to, out.get("tier"), rich):
             return                                       # big heading + the prize GIF, one message
-        if await _token_send_gif(context, ADMIN_ID, out.get("tier"), caption=caption):
+        if await _token_send_gif(context, to, out.get("tier"), caption=caption):
             return                                       # classic: the GIF with a caption
-        await context.bot.send_message(ADMIN_ID, caption, parse_mode=ParseMode.HTML)
+        await context.bot.send_message(to, caption, parse_mode=ParseMode.HTML)
     except Exception as e:
         print("TOKEN CREATOR CASH POST ERROR:", e)
 
@@ -7459,7 +7460,7 @@ async def _token_redeem_begin(context, uid: int, chat_id: int, pid: int) -> None
         await context.bot.send_message(chat_id, f"✅ جايزتك <b>#{p['id']}</b> اتسلّمت قبل كده.", parse_mode=ParseMode.HTML); return
     if p.get("redeem"):
         r = p["redeem"]
-        await context.bot.send_message(chat_id, f"✅ طلبك اتسجل قبل كده:\n📱 <code>{r['phone']}</code> · 💸 {r['method']}\nالإدارة هتحوّلك الفلوس في أقرب وقت 🙌", parse_mode=ParseMode.HTML); return
+        await context.bot.send_message(chat_id, f"✅ طلبك اتسجل قبل كده:\n📱 <code>{r['phone']}</code> · 💸 {r['method']}\nكويوي هيحوّلك الفلوس في أقرب وقت 🙌❤️‍🔥", parse_mode=ParseMode.HTML); return
     _token_redeem_wait()[str(uid)] = {"pid": pid, "step": "phone"}
     _token_mark_dirty()
     await context.bot.send_message(chat_id, _token_redeem_phone_prompt(p), parse_mode=ParseMode.HTML,
@@ -7538,13 +7539,11 @@ async def _token_redeem_cb_inner(context, q) -> None:
             p["redeem"] = {"phone": phone, "method": method, "at": int(time.time())}
             _token_mark_dirty()
             await save_token_event()
-            await _token_notify_admin(
-                context,
-                f"💰 <b>طلب استلام جايزة #{p['id']}</b>\n👤 {_token_name(uid)} (<code>{uid}</code>)\n💵 <b>{p['cash']}</b> جنيه\n📱 <code>{phone}</code>\n💸 {method}",
-                InlineKeyboardMarkup([[B("✅ اتحوّلت", callback_data=f"{TOKEN_CB}:rpaid:{p['id']}")]]))
+            _rtxt, _rkb = _token_admin_redeem_msg(p, uid, phone, method)
+            await _token_notify_admin(context, _rtxt, _rkb)
         await q.answer("✅")
         await await_edit(f"✅ <b>تمام!</b> سجّلنا طلبك\n🆔 <b>#{p['id']}</b> · 💰 {p['cash']} جنيه\n📱 <code>{phone}</code> · 💸 {method}\n"
-                         "الإدارة هتحوّلك الفلوس في أقرب وقت 🙌" + ("\n\n<i>(Preview — مفيش حاجة اتبعتت للإدارة)</i>" if preview else ""))
+                         "كويوي هيحوّلك الفلوس في أقرب وقت 🙌❤️‍🔥" + ("\n\n<i>(Preview — مفيش حاجة اتبعتت للإدارة)</i>" if preview else ""))
     else:
         await q.answer()
 
@@ -7572,7 +7571,7 @@ async def prize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("عندك أكتر من جايزة كاش — اختار اللي عايز تستلمها:", reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton(f"💰 {p['cash']} جنيه — #{p['id']}", callback_data=f"{TOKEN_REDEEM_CB}:go:{p['id']}")] for p in todo]))
     elif mine:
-        await update.message.reply_text("كل جوايزك الكاش اتسجّلت ✅ الإدارة هتحوّلك الفلوس في أقرب وقت 🙌")
+        await update.message.reply_text("كل جوايزك الكاش اتسجّلت ✅ كويوي هيحوّلك الفلوس في أقرب وقت 🙌❤️‍🔥")
     else:
         await update.message.reply_text("لسه مكسبتش جايزة كاش 🥔 كمّل حل في الـ Quizzits Hunt — ولو كسبت هتلاقي زرار REDEEM PRIZE 🎊 (أو اكتب /prize).")
 
@@ -7758,6 +7757,47 @@ async def _token_notify_admin(context, text: str, kb=None) -> None:
     except Exception as e:
         print("TOKEN ADMIN NOTIFY ERROR:", e)
 
+def _token_admin_prize_text(out: dict, user_id) -> str:
+    """The 💠 ping the creator gets for EVERY prize — one builder for real wins and /token_preview creator."""
+    tag = _token_gtag(out["grp"])
+    return (f"💠 <b>Prize #{out['prize_id']}</b> · {tag}\n{_token_name(user_id)} (<code>{user_id}</code>)\n"
+            f"{_token_tier(out['tier'])[1]} — {_token_reward_text(out['tier'], out['kind'])}\n💼 ميزانية {tag} المتبقية: <b>{out['budget_left']:g}</b>")
+
+def _token_admin_redeem_msg(p: dict, uid: int, phone: str, method: str, preview: bool = False):
+    """-> (text, keyboard): the creator's 'طلب استلام جايزة' message. The preview's button does nothing."""
+    cb = f"{TOKEN_CB}:noop" if preview else f"{TOKEN_CB}:rpaid:{p['id']}"
+    return (f"💰 <b>طلب استلام جايزة #{p['id']}</b>\n👤 {_token_name(uid)} (<code>{uid}</code>)\n💵 <b>{p['cash']}</b> جنيه\n📱 <code>{phone}</code>\n💸 {method}",
+            InlineKeyboardMarkup([[InlineKeyboardButton("✅ اتحوّلت", callback_data=cb)]]))
+
+async def _token_preview_creator(context, chat_id: int, tier: str | None = "gold", kind: str = "cash") -> None:
+    """/token_preview creator [tier] [cash|sub] — sends YOU exactly what the creator gets when someone wins. Fake data:
+    nothing is saved, deducted, or sent to anyone else (the ✅ button is inert)."""
+    tier = tier or "gold"
+    out = _token_preview_out(tier, kind, chat_id)
+    out.update(grp="mfm", budget_left=max(0.0, TOKEN_DEFAULT_BUDGET - (out.get("cash") or 0)))
+    async def say(text, kb=None):
+        await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+    await say("📨 <b>Preview — اللي بيوصلك (Creator) لما حد يكسب</b>\nبيانات وهمية: مفيش حاجة بتتحفظ أو بتتخصم، ومفيش حاجة بتتبعت لحد غيرك.")
+    await asyncio.sleep(0.6)
+    await say("① <b>إشعار الجايزة</b> — بيوصلك مع كل جايزة (كاش أو اشتراك):")
+    await say(_token_admin_prize_text(out, chat_id))
+    if kind == "cash":
+        await asyncio.sleep(0.6)
+        await say("② <b>بوست الإعلان</b> — GIF + نص جاهز تنشره في القناة (مع كل فايز كاش):")
+        await _token_creator_cash_post(context, out, to=chat_id)
+        await asyncio.sleep(0.6)
+        await say("③ <b>طلب الاستلام</b> — بيوصلك لما الفايز يكتب رقمه ويختار طريقة التحويل:")
+        _p = {"id": 0, "cash": out["cash"]}
+        _t, _kb = _token_admin_redeem_msg(_p, chat_id, "01012345678", "Vodafone Cash", preview=True)
+        await say(_t, _kb)
+    else:
+        await asyncio.sleep(0.6)
+        await say("② الاشتراك بيتسلّم للفايز بلينك تفعيل تلقائي — مفيش بوست ولا طلب استلام ليك.")
+    await asyncio.sleep(0.6)
+    await say("④ <b>تنبيه خلاص الكاش</b> — بيوصلك لما ميزانية Pool تقل عن الحد الأدنى:")
+    await say(f"💸 <b>كاش {_token_gtag('mfm')} خلص!</b> الميزانية بقت أقل من {TOKEN_MIN_CASH} جنيه.\n"
+              f"الـ Event لسه شغال وبيدّي <b>اشتراكات بس</b> لـ {_token_gtag('mfm')} — اقفله لما تحب.\n\n<i>(+ ملخّص الحالة الحقيقي)</i>", _token_end_kb())
+
 # 🔸 / 🔴🟡🟢🔵🟣 — shown at the start of every question while the event runs
 TOKEN_GRADE_EMOJI = ("🔴", "🟡", "🟢", "🔵", "🟣")
 
@@ -7810,10 +7850,7 @@ async def _token_after_answer(context, user_id: int, qkey: str | None, is_correc
             _spawn_bg(_token_deliver(context, user_id, out))
         tag = _token_gtag(out["grp"])
         if out["tier"]:
-            nm = _token_name(user_id)
-            await _token_notify_admin(context,
-                f"💠 <b>Prize #{out['prize_id']}</b> · {tag}\n{nm} (<code>{user_id}</code>)\n"
-                f"{_token_tier(out['tier'])[1]} — {_token_reward_text(out['tier'], out['kind'])}\n💼 ميزانية {tag} المتبقية: <b>{out['budget_left']:g}</b>")
+            await _token_notify_admin(context, _token_admin_prize_text(out, user_id))
             if out.get("kind") == "cash":
                 await _token_creator_cash_post(context, out)   # 🎞 prize GIF + caption, for every cash winner
         if out.get("cash_out"):
@@ -7881,6 +7918,10 @@ async def token_preview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_creator(update):
         await update.message.reply_text(MSG_ADMIN_ONLY); return
     args = [a.lower() for a in (context.args or [])]
+    if "creator" in args or "me" in args:
+        _t = next((a for a in args if a in {t[0] for t in TOKEN_TIERS}), "gold")
+        await _token_preview_creator(context, update.effective_chat.id, _t, "sub" if "sub" in args else "cash")
+        return
     if "all" in args or "tour" in args:
         _spawn_bg(_token_preview_tour(context, update.effective_chat.id))
         return
@@ -7890,7 +7931,7 @@ async def token_preview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kind = "cash" if "cash" in args else "sub" if "sub" in args else random.choice(["cash", "sub"])
     out = _token_preview_out(tier, kind, update.effective_chat.id)
     await update.message.reply_text("🎬 <b>Preview</b> — بيانات وهمية، مفيش حاجة بتتحفظ أو بتتخصم.\n"
-                                    "<i>/token_preview gold cash · silver sub · potato · <b>all</b> (كل اللي اللاعب بيشوفه)</i>", parse_mode=ParseMode.HTML)
+                                    "<i>/token_preview gold cash · silver sub · potato · <b>all</b> (كل اللي اللاعب بيشوفه) · <b>creator</b> [gold cash] (اللي بيوصلك إنت)</i>", parse_mode=ParseMode.HTML)
     await _token_reveal(context, update.effective_chat.id, out)
 
 
@@ -8205,6 +8246,7 @@ def _token_odds_view() -> tuple:
 def _token_preview_menu_kb() -> InlineKeyboardMarkup:
     B = InlineKeyboardButton
     rows = [[B("🎞 كل اللي اللاعب بيشوفه (Full tour)", callback_data=f"{TOKEN_CB}:pvall")],
+            [B("📨 اللي بيوصلك لما حد يكسب (Creator)", callback_data=f"{TOKEN_CB}:pvcr")],
             [B("💬 Quizzy: 1st", callback_data=f"{TOKEN_CB}:pvq:1"), B("💬 2nd", callback_data=f"{TOKEN_CB}:pvq:2"), B("💬 3rd+", callback_data=f"{TOKEN_CB}:pvq:3")],
             [B("🎲 Random", callback_data=f"{TOKEN_CB}:pv:rand:-"), B("🥔 Potato", callback_data=f"{TOKEN_CB}:pv:potato:-")]]
     for t in TOKEN_TIERS:
@@ -8331,6 +8373,9 @@ async def _token_cb_inner(update: Update, context: ContextTypes.DEFAULT_TYPE, q)
             await _token_intro_start(context, q.message.chat_id, _token_preview_out("gold", "sub", q.message.chat_id), "p", d)
         except Exception as e:
             print("TOKEN INTRO PREVIEW ERROR:", e)
+    elif act == "pvcr":
+        await q.answer("📨")
+        _spawn_bg(_token_preview_creator(context, q.message.chat_id, "gold", "cash"))
     elif act == "pvall":
         await q.answer("🎞 بدأ الـ Preview الكامل")
         _spawn_bg(_token_preview_tour(context, q.message.chat_id))
