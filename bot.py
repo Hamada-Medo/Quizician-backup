@@ -6824,12 +6824,12 @@ def make_prize_link(tier: str, days: int) -> str:
 # expected = planned NEW correct answers/day · peak/tol/bmin/bstr = brake · grade_n = answers-without-a-Quizzit where
 # the 🔴🟡🟢🔵🟣 colour changes (same for both, so MNU's colours look just like MFM's).
 TOKEN_GROUPS = {
-    "mfm": {"label": "MFM", "p0": 0.010, "k": 0.0008, "pmax": 0.15, "wrong": 0.0005,
-            "odds_scale": 1.0, "pity_scale": 1.0, "pot_max": None, "cash_share": 0.30,
+    "mfm": {"label": "MFM", "p0": 0.010, "k": 0.0015, "pmax": 0.15, "wrong": 0.0005,
+            "odds_scale": 1.0, "pity_scale": 2.0, "pot_max": None, "cash_share": 0.30,
             "expected": 3500, "peak": 3.5, "tol": 1.3, "bmin": 0.10, "bstr": 0.7, "grade_n": (8, 19, 35, 56),
             "dyn": True, "dyn_min": 0.05, "dyn_max": 20.0},
-    "mnu": {"label": "MNU", "p0": 0.006, "k": 0.0005, "pmax": 0.10, "wrong": 0.0005,
-            "odds_scale": 3.0, "pity_scale": 3.0, "pot_max": 3, "cash_share": 0.0,
+    "mnu": {"label": "MNU", "p0": 0.006, "k": 0.001, "pmax": 0.10, "wrong": 0.0005,
+            "odds_scale": 3.0, "pity_scale": 3.5, "pot_max": 3, "cash_share": 0.0,
             "expected": 2500, "peak": 6.0, "tol": 2.5, "bmin": 0.60, "bstr": 0.4, "grade_n": (8, 19, 35, 56)},
 }
 
@@ -7138,7 +7138,7 @@ def _token_user(uid: int, grp: str) -> dict:
 
 def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random, correct: bool = True, boost: float = 1.0) -> dict | None:
     """One answer to a question the player hasn't used yet. Right OR wrong, the question is used up for them; a wrong
-    one also lowers their chance a little, and only a correct one can drop a Quizzit. Synchronous on purpose (see
+    one also RAISES their chance a little (+g['wrong']), and only a correct one can drop a Quizzit. Synchronous on purpose (see
     header). None = nothing happened."""
     st = TOKEN_STATE
     if not st["active"] or not qkey:
@@ -7153,7 +7153,7 @@ def _token_roll(uid: int, qkey: str, now: float | None = None, rng=random.random
     u = _token_user(uid, grp)
     _token_mark_dirty()
     if not correct:
-        u["s"] = max(0.0, u["s"] - g["wrong"])      # a wrong answer takes a little of the progress back
+        u["s"] = u["s"] + g["wrong"]                # a wrong answer ADDS a little progress (but can never drop a Quizzit itself)
         return None
     now = time.time() if now is None else now
     pool["counted"] += 1
@@ -7364,10 +7364,10 @@ async def _token_creator_cash_post(context, out: dict, to: int | None = None) ->
     posted in the announcements channel: no private details, and the "what's left" line is there to make everybody hurry."""
     to = to or ADMIN_ID
     nick, cash, left = _token_nick(out.get("uid")), f"{out['cash']:g}", f"{out['budget_left']:g}"
-    rich = (f"<blockquote><b>{TOKEN_WIN_HEADER}</b></blockquote><h1>CONGRATULATION!!</h1>"
-            f"<p>فاز <b>{nick}</b> {cash} جنية 🤩❤️‍🔥<br>وباقي فالسحب <b>{left}</b> جنية 🙈✨</p>")
-    caption = (f"<blockquote><b>{TOKEN_WIN_HEADER}</b></blockquote><b>CONGRATULATION!!</b>\n"
-               f"فاز <b>{nick}</b> {cash} جنية 🤩❤️‍🔥\n"
+    rich = (f"<blockquote><b>{TOKEN_WIN_HEADER}</b></blockquote><h1>CONGRATULATION {nick} !!</h1>"
+            f"<p>فزت بـ {cash} جنية 🤩❤️‍🔥<br>وباقي فالسحب <b>{left}</b> جنية 🙈✨</p>")
+    caption = (f"<blockquote><b>{TOKEN_WIN_HEADER}</b></blockquote><b>CONGRATULATION {nick} !!</b>\n"
+               f"فزت بـ {cash} جنية 🤩❤️‍🔥\n"
                f"وباقي فالسحب <b>{left}</b> جنية 🙈✨")
     try:
         if await _token_send_rich(context, to, out.get("tier"), rich):
@@ -8228,7 +8228,7 @@ def _token_odds_view() -> tuple:
         pots = (0, 1, 2, 3) if g["pot_max"] is None else tuple(range(0, g["pot_max"] + 1))
         lines.append(f"<b>━ {g['label']} ━</b>")
         lines.append(f"💠 فرصة الـ Quizzit: <b>{g['p0'] * 100:g}%</b> في أول إجابة، <b>+{g['k'] * 100:g}%</b> لكل إجابة صح جديدة، "
-                     f"<b>−{g['wrong'] * 100:g}%</b> لكل غلطة (حد أقصى {g['pmax'] * 100:g}%) ≈ <b>~{_token_avg_gap(grp):.0f}</b> إجابة صح لكل Quizzit")
+                     f"<b>+{g['wrong'] * 100:g}%</b> لكل غلطة (حد أقصى {g['pmax'] * 100:g}%) ≈ <b>~{_token_avg_gap(grp):.0f}</b> إجابة صح لكل Quizzit")
         lines.append("📊 فرصة الجايزة حسب البطاطس ورا بعض:")
         for k in pots:
             o = _token_odds(k, grp)
