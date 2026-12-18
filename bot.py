@@ -4905,6 +4905,153 @@ async def reply_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await admin_log(context, "↩️ /reply", f"{html.escape(label)} → #{d['target']}", q.from_user.id)
     raise ApplicationHandlerStop
 
+# ═══════════════════════════════════════════════════════════════
+# 🪞 MIRROR / PUPPET — the bot lets the Creator "be" the bot inside one chosen group at a time.
+#   /mirror            → pick which chat (the EVENT_GROUPS list) is live, or ⛔ off.
+#   While a chat is live, every message in it (from anyone) is forwarded into MIRROR_GROUP_ID.
+#   When the Creator REPLIES to one of those forwarded messages inside the mirror group, the bot posts that reply
+#   into the live chat as its OWN message (copy_message: text/formatting/media/stickers all kept), threaded under the
+#   original message. Plain (non-reply) messages in the mirror group are never sent anywhere.
+# The live chat survives restarts (rides the sessions snapshot); the message map is in RAM only, so after a
+# restart only messages mirrored from then on can be replied to.
+# The bot must SEE the chat's messages: make it an admin there (or turn off its privacy mode in @BotFather).
+# ═══════════════════════════════════════════════════════════════
+MIRROR_GROUP_ID = -1005680496975
+MIRROR_STATE: dict = {"idx": None}   # index into EVENT_GROUPS of the live chat, None = off
+MIRROR_MAP: dict = {}                # message id inside the mirror group -> (source chat id, source message id)
+MIRROR_MAP_MAX = 3000
+
+def _mirror_live():
+    """(chat_id, label) of the chat being mirrored right now, or None."""
+    i = MIRROR_STATE.get("idx")
+    if isinstance(i, int) and 0 <= i < len(EVENT_GROUPS):
+        return EVENT_GROUPS[i]
+    return None
+
+def _mirror_remember(mirror_msg_id: int, chat_id: int, msg_id: int) -> None:
+    MIRROR_MAP[mirror_msg_id] = (chat_id, msg_id)
+    if len(MIRROR_MAP) > MIRROR_MAP_MAX:
+        for k in list(MIRROR_MAP)[: len(MIRROR_MAP) - MIRROR_MAP_MAX]:
+            MIRROR_MAP.pop(k, None)
+
+def _mirror_sender(msg) -> str:
+    u = msg.from_user
+    if u:
+        return u.full_name or (u.username or str(u.id))
+    return (msg.sender_chat.title if msg.sender_chat else None) or "?"
+
+async def _mirror_forward(context, msg) -> None:
+    """Puts one live-chat message into the mirror group and remembers where it came from."""
+    chat_id, mid = msg.chat_id, msg.message_id
+    try:
+        sent = await context.bot.forward_message(chat_id=MIRROR_GROUP_ID, from_chat_id=chat_id, message_id=mid)
+        _mirror_remember(sent.message_id, chat_id, mid)
+        return
+    except Exception:
+        pass   # forwarding blocked (protected chat, hidden sender...) — copy it under a name tag instead
+    try:
+        head = f"👤 <b>{html.escape(_mirror_sender(msg))}</b>"
+        if msg.text and not msg.caption:
+            sent = await context.bot.send_message(chat_id=MIRROR_GROUP_ID, text=f"{head}\n{html.escape(msg.text)}"[:4096],
+                                                  parse_mode=ParseMode.HTML)
+        else:
+            await context.bot.send_message(chat_id=MIRROR_GROUP_ID, text=head, parse_mode=ParseMode.HTML)
+            sent = await context.bot.copy_message(chat_id=MIRROR_GROUP_ID, from_chat_id=chat_id, message_id=mid)
+        _mirror_remember(sent.message_id, chat_id, mid)
+    except Exception as e:
+        print(f"mirror: couldn't mirror message {mid} from {chat_id}: {e}")
+
+async def mirror_in(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Every message of the live chat -> the mirror group. Never blocks the other handlers."""
+    try:
+        msg = update.effective_message
+        live = _mirror_live()
+        if not msg or not live or msg.chat_id != live[0]:
+            return
+        if msg.from_user and msg.from_user.id == context.bot.id:
+            return
+        _spawn_bg(_mirror_forward(context, msg))   # background: the chat's own handlers must not wait on the extra send
+    except Exception as e:
+        print(f"mirror_in error: {e}")
+
+async def mirror_out(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Creator's reply inside the mirror group -> posted by the bot into the live chat."""
+    try:
+        msg = update.effective_message
+        if not msg or msg.chat_id != MIRROR_GROUP_ID or not msg.reply_to_message:
+            return
+        if not update.effective_user or update.effective_user.id not in SUPERADMIN_IDS:
+            return
+        if msg.text and msg.text.startswith("/"):
+            return   # commands (/mirror ...) are commands, not puppet speech
+        tgt = MIRROR_MAP.get(msg.reply_to_message.message_id)
+        if not tgt:
+            return   # replying to something that isn't a mirrored message
+        src_chat, src_msg = tgt
+        live = _mirror_live()
+        if not live or live[0] != src_chat:
+            await msg.reply_text("⚠️ الشات ده مش متفعّل دلوقتي — فعّله من /mirror الأول.")
+            return
+        try:
+            await context.bot.copy_message(chat_id=src_chat, from_chat_id=MIRROR_GROUP_ID, message_id=msg.message_id,
+                                           reply_to_message_id=src_msg, allow_sending_without_reply=True)
+        except Exception as e:
+            await msg.reply_text(f"❌ معرفتش أبعت في {html.escape(live[1])}: {html.escape(str(e))}", parse_mode=ParseMode.HTML)
+            return
+        try:
+            await msg.set_reaction(ReactionTypeEmoji("👌"))
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"mirror_out error: {e}")
+
+def _mirror_menu():
+    live = _mirror_live()
+    now = html.escape(live[1]) if live else "⛔ OFF"
+    rows = [[InlineKeyboardButton(("✅ " if live and live[0] == cid else "") + label, callback_data=f"mir:{i}")]
+            for i, (cid, label) in enumerate(EVENT_GROUPS)]
+    rows.append([InlineKeyboardButton("⛔ Turn off", callback_data="mir:off")])
+    text = (f"🪞 <b>Mirror</b>\n\nالشات المتفعّل دلوقتي: <b>{now}</b>\n\n"
+            "رسايل الشات ده كلها بتتحول للميرور جروب، وأي Reply منك عليها هناك البوت يبعته في الشات كأنه كلامه.\n"
+            "اختار الشات:")
+    return text, InlineKeyboardMarkup(rows)
+
+async def mirror_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_creator(update):
+        await update.message.reply_text(MSG_ADMIN_ONLY)
+        return
+    text, kb = _mirror_menu()
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+async def mirror_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id not in SUPERADMIN_IDS:
+        await q.answer("Creator only.", show_alert=True)
+        raise ApplicationHandlerStop
+    val = (q.data or "").split(":", 1)[-1]
+    if val == "off":
+        MIRROR_STATE["idx"] = None
+    elif val.isdigit() and int(val) < len(EVENT_GROUPS):
+        MIRROR_STATE["idx"] = int(val)
+    else:
+        await q.answer()
+        raise ApplicationHandlerStop
+    await q.answer("🪞 ✔")
+    live = _mirror_live()
+    try:
+        await context.bot.send_message(
+            chat_id=MIRROR_GROUP_ID,
+            text=(f"🪞 دلوقتي بعمل ميرور لـ: <b>{html.escape(live[1])}</b>" if live else "🪞 الميرور اتقفل ⛔"),
+            parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"mirror: couldn't post the status note in the mirror group: {e}")
+    text, kb = _mirror_menu()
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except BadRequest:
+        pass   # same content tapped again
+    raise ApplicationHandlerStop
+
 async def previewboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/previewboard [rank] — plays the leaderboard entry animation on a fake 20-person board with YOU entering
     at `rank` (default 9). Same code path as the real thing, so what you see is what students get."""
@@ -8591,6 +8738,7 @@ def _sessions_snapshot() -> dict:
         # archives a played event with its leaderboard — see the EVENTS section.
         "events":                    EVENTS,
         "honor_lists":               HONOR_LISTS,
+        "mirror_idx":                MIRROR_STATE.get("idx"),   # 🪞 which chat is being mirrored (None = off)
         # Today's analytics record (the permanent history lives in
         # stats_history.json — this keeps today intact if the disk is wiped).
         "stats_today":               _stats_snapshot_today(),
@@ -8708,6 +8856,9 @@ def _restore_sessions_dict(raw: dict) -> None:
     _events_rekey()   # snapshots from before multi-event keyed EVENTS by year
     if "event_sessions" in raw:   # snapshots from before event runs were saved: leave any live runs alone
         _restore_event_sessions(raw.get("event_sessions"))
+    if "mirror_idx" in raw:
+        _mi = raw.get("mirror_idx")
+        MIRROR_STATE["idx"] = _mi if isinstance(_mi, int) and 0 <= _mi < len(EVENT_GROUPS) else None
     if isinstance(raw.get("honor_lists"), dict):   # older snapshots predate it — leave the live lists alone
         HONOR_LISTS.clear()
         HONOR_LISTS.update({k: v for k, v in raw["honor_lists"].items() if isinstance(v, str)})
@@ -13753,6 +13904,7 @@ def _event_is_once(ev: dict) -> bool:
 EVENT_GROUPS = [
     (-1004348171172, "Medify Chatting group"),
     (-1003887304129, "جروب الرجاله"),
+    (-1006075066180, "Quizician - Events"),   # appended LAST so the indexes of the groups above (rpl:/evta_gg: buttons) never shift
 ]
 EVENT_GROUP_TIMER_CHOICES = (15, 20, 30, 45, 60, 90)
 EVENT_GROUP_GAP_SECONDS = 1        # pause between a question closing and the next one going out
@@ -29151,6 +29303,11 @@ app.add_handler(MessageHandler(_RedeemPhoneFilter(), token_redeem_phone), group=
 app.add_handler(CommandHandler("prize", prize_cmd))
 app.add_handler(CommandHandler("reply",            reply_cmd))
 app.add_handler(CallbackQueryHandler(reply_cb, pattern=r"^rpl:"), group=-1)
+app.add_handler(CommandHandler("mirror",           mirror_cmd))
+app.add_handler(CallbackQueryHandler(mirror_cb, pattern=r"^mir:"), group=-1)
+# 🪞 Mirror: both run before every gate and never stop the update, so the chats keep working exactly as before.
+app.add_handler(MessageHandler((filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST) & ~filters.StatusUpdate.ALL, mirror_in), group=-50)
+app.add_handler(MessageHandler(filters.Chat(MIRROR_GROUP_ID) & filters.REPLY & filters.UpdateType.MESSAGE, mirror_out), group=-51)   # own group: one handler per group runs, and mirror_in would match these first
 app.add_handler(CallbackQueryHandler(_event_group_ready_cb, pattern=r"^evgrd:"), group=-6)   # LET'S GO: anyone in the group, before every gate
 app.add_handler(CommandHandler("time",             time_cmd))
 app.add_handler(CommandHandler("quiz_list",       quiz_list_cmd))
