@@ -10989,7 +10989,7 @@ async def _deliver_next_lecture_question(context: ContextTypes.DEFAULT_TYPE, use
     async def _drop_dead(mid: int):
         if entry and mid in entry.get("ids", []):
             entry["ids"].remove(mid)
-            if not entry["ids"]:
+            if not entry["ids"] and not entry.get("written"):
                 QUIZ_INDEX[year].pop(session["lecture_key"], None)  # whole lecture was deleted
         dead_status = poll_status_by_mid.pop(mid, None)
         if dead_status is not None:
@@ -12543,7 +12543,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ev_edit = AWAITING_EVENT_EDIT.get(real_uid)
     if ev_edit and is_admin(update):
-        if ev_edit["kind"] != "i":
+        if ev_edit["kind"] not in ("i", "wr"):
             await update.message.reply_text("📝 مستني نص مش صورة — ابعت النص، أو دوس Cancel.")
             return
         AWAITING_EVENT_EDIT.pop(real_uid, None)
@@ -14021,7 +14021,6 @@ def _event_group_rank(ev: dict, with_bonus: bool = True) -> list:
                 correct += 1
         by[uid] = {"user_id": uid, "name": a.get("name") or "?", "reg": bool(a.get("reg")),
                    "correct": correct, "answered": len(a.get("ans") or {}), "duration": round(dur, 1)}
-    cap = max(EVENT_GROUP_WRITTEN_SECONDS_MIN, int(g.get("seconds") or 30))
     for rec in (g.get("wrecs") or {}).values():
         try:
             uid = int(rec["uid"])
@@ -14035,7 +14034,7 @@ def _event_group_rank(ev: dict, with_bonus: bool = True) -> list:
         r["answered"] += 1
         if rec.get("ok") is True:
             r["correct"] += 1
-        r["duration"] = round(r["duration"] + min(float(rec.get("secs") or 0), cap), 1)
+        r["duration"] = round(r["duration"] + float(rec.get("secs") or 0), 1)
     rows = list(by.values())
     if with_bonus:
         for r in rows:
@@ -14218,7 +14217,7 @@ async def _event_group_start(context, eid: str, ev: dict) -> tuple:
     if g.get("status") == "running":
         return False, "الـ Event شغال بالفعل."
     await _event_group_unmute_all(context, ev)   # anyone still muted from an earlier run
-    g.update({"w_i": 0, "wcur": None, "muted": [], "wrecs": {}, "w_seen": 0})
+    g.update({"w_i": 0, "wcur": None, "muted": [], "wrecs": {}, "w_seen": 0, "wboards": {}})
     g.update({"status": "running", "phase": "ready", "idx": 0, "cur": None, "answers": {}, "total": len(ev["questions"]) + _event_written_count(ev),
               "next_at": 0, "start_at": None, "fails": 0, "last_case_group": None, "cd": None, "board_msg_id": None})
     ev["bonus"] = 0   # a fresh run starts without the previous run's bonus points
@@ -14328,65 +14327,246 @@ def _event_wq_player_name(user) -> str:
     return nm[:30]
 
 def _event_wq_markup(g: dict, img_msg_id: int):
-    """The green / red name buttons under one written image (only answers that already have a verdict)."""
-    rows, row = [], []
-    for rec in list((g.get("wrecs") or {}).values()):
-        if rec.get("img") != img_msg_id or rec.get("ok") is None:
-            continue
-        row.append(InlineKeyboardButton(rec["name"], callback_data="evgw:x",
-                                        api_kwargs={"style": "success" if rec["ok"] else "danger"}))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-        if len(rows) >= 45:
-            break
-    if row:
-        rows.append(row)
-    return InlineKeyboardMarkup(rows) if rows else None
+    """The green / red name buttons under one written image, fastest answer first (Telegram allows 100)."""
+    recs = sorted((r for r in list((g.get("wrecs") or {}).values())
+                   if r.get("img") == img_msg_id and r.get("ok") is not None), key=lambda r: r.get("secs") or 0)[:100]
+    btns = [InlineKeyboardButton(r["name"], callback_data="evgw:x", api_kwargs={"style": "success" if r["ok"] else "danger"}) for r in recs]
+    return InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)]) if btns else None
 
 def _event_wq_can_review(uid: int, ev: dict) -> bool:
     return uid == ev.get("created_by") or uid in SUPERADMIN_IDS
 
-def _event_wq_review_text(rec: dict) -> str:
-    state = "⏳ مستني قرارك" if rec.get("ok") is None else ("✅ صح" if rec["ok"] else "❌ غلط")
-    return (f"🖼 <b>صورة {rec['n']}</b> — {html.escape(rec['name'])}\\n"
-            f"✍️ <code>{html.escape(rec['text'])}</code>\\n"
-            + (f"🔑 الإجابة: <code>{html.escape(rec['ans'])}</code>\\n" if rec.get("ans") else "")
-            + f"\\nالنتيجة: {state}")
+# ── the creator's single review message per written image ───────────────────────────────────
+# One message in the creator's DMs, edited as answers arrive. It's a Telegram RICH message (Bot API 10.1+): every
+# answer is a line with its ✅ / ❌ buttons INSIDE the text. If Telegram refuses a rich message (old server / client
+# support), it falls back to an ordinary message + inline keyboard with the same content and callbacks.
+_WQ_RICH_OK = True
+_WQ_RICH_FAILS = 0
+_WQ_BOARD_STATE: dict = {}
+_WQ_TASKS: set = set()
 
-def _event_wq_review_markup(eid: str, key: str, img: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Correct", callback_data=f"evwr:{eid}:{key}:1"),
-         InlineKeyboardButton("❌ Incorrect", callback_data=f"evwr:{eid}:{key}:0")],
-        [InlineKeyboardButton("➡️ Next image", callback_data=f"evwn:{eid}:{img}")],
-    ])
+class _WQRetry(Exception):
+    pass
+
+async def _tg_rich_api(bot, method: str, payload: dict):
+    """Raw Bot API call: python-telegram-bot has no sendRichMessage / rich editMessageText of its own."""
+    import httpx
+    async with httpx.AsyncClient(timeout=20) as cl:
+        r = await cl.post(f"{bot.base_url}/{method}", json=payload)
+    try:
+        data = r.json()
+    except Exception:
+        raise RuntimeError(f"{method}: HTTP {r.status_code}")
+    if not data.get("ok"):
+        raise RuntimeError(str(data.get("description") or data))
+    return data["result"]
+
+def _wq_one_line(t: str, n: int) -> str:
+    t = " ".join((t or "").split())
+    return t[:n] + ("…" if len(t) > n else "")
+
+WQ_RICH_PER_MSG = 100     # answers per review message (rich); more answers continue in a 2nd message
+WQ_CLASSIC_PER_MSG = 30   # fallback keyboard: Telegram caps a message at 100 buttons / 4096 characters
+_WQ_SIG: dict = {}        # (chat, message id) -> what is already on screen, so unchanged parts aren't re-edited
+
+def _wq_board_parts(g: dict, img: int):
+    """Answers of one image, FASTEST FIRST, plus the ✅ / ❌ / ⏳ counts."""
+    recs = sorted(((k, r) for k, r in (g.get("wrecs") or {}).items() if r.get("img") == img), key=lambda x: x[1].get("secs") or 0)
+    ok_n = sum(1 for _, r in recs if r.get("ok") is True)
+    bad_n = sum(1 for _, r in recs if r.get("ok") is False)
+    return recs, ok_n, bad_n, len(recs) - ok_n - bad_n
+
+def _wq_pages(n: int, per: int) -> int:
+    return max(1, -(-n // per))
+
+def _wq_board_head(ev: dict, img: int, board: dict, closed: bool, page: int) -> list:
+    esc = html.escape
+    title = f"🖼 صورة {board['n']}/{_event_written_count(ev)} — {esc(ev['name'])}"
+    if page:
+        return [f"<b>{title}</b> (تكملة {page + 1})"]
+    recs, ok_n, bad_n, pend_n = _wq_board_parts(ev["group"], img)
+    out = [f"<b>{title}</b>"]
+    if board.get("ans"):
+        out.append(f"🔑 الإجابة: <code>{esc(_wq_one_line(board['ans'], 200))}</code>")
+    out.append(f"👥 {len(recs)} · ✅ {ok_n} · ❌ {bad_n} · ⏳ {pend_n} — " + ("➡️ اتعدّت" if closed else "🟢 مفتوحة"))
+    return out
+
+def _wq_board_rich_html(eid: str, ev: dict, img: int, board: dict, closed: bool, page: int = 0) -> str:
+    esc = html.escape
+    recs = _wq_board_parts(ev["group"], img)[0]
+    per = WQ_RICH_PER_MSG
+    p = [f"<p>{line}</p>" for line in _wq_board_head(ev, img, board, closed, page)] + ["<hr/>"]
+    if not recs:
+        p.append("<p>مستني إجابات الطلبة…</p>")
+    for i, (key, r) in enumerate(recs[page * per:(page + 1) * per], page * per + 1):
+        yes = f'<tg-button type="callback_data" style="success" data="evwr:{eid}:{key}:1">✅</tg-button>'
+        no = f'<tg-button type="callback_data" style="danger" data="evwr:{eid}:{key}:0">❌</tg-button>'
+        em, btn = ("⏳", f"{yes} {no}") if r["ok"] is None else (("✅", no) if r["ok"] else ("❌", yes))
+        p.append(f"<p>{i}. {em} <b>{esc(_wq_one_line(r['name'], 30))}</b> — <code>{esc(_wq_one_line(r['text'], 80))}</code> "
+                 f"<i>{r.get('secs') or 0:.1f}s</i> {btn}</p>")
+    if not closed and page == _wq_pages(len(recs), per) - 1:
+        p.append(f'<tg-button-row><tg-button type="callback_data" style="primary" data="evwn:{eid}:{img}">➡️ Next image</tg-button></tg-button-row>')
+    return "\n".join(p)
+
+def _wq_board_classic(eid: str, ev: dict, img: int, board: dict, closed: bool, page: int = 0):
+    esc = html.escape
+    recs = _wq_board_parts(ev["group"], img)[0]
+    per = WQ_CLASSIC_PER_MSG
+    lines = _wq_board_head(ev, img, board, closed, page) + [""]
+    if not recs:
+        lines.append("مستني إجابات الطلبة…")
+    rows = []
+    for i, (key, r) in enumerate(recs[page * per:(page + 1) * per], page * per + 1):
+        em = "⏳" if r["ok"] is None else ("✅" if r["ok"] else "❌")
+        lines.append(f"{i}. {em} <b>{esc(_wq_one_line(r['name'], 16))}</b> — <code>{esc(_wq_one_line(r['text'], 40))}</code> {r.get('secs') or 0:.1f}s")
+        if r["ok"] is None:
+            rows.append([InlineKeyboardButton(f"{i} ✅", callback_data=f"evwr:{eid}:{key}:1"),
+                         InlineKeyboardButton(f"{i} ❌", callback_data=f"evwr:{eid}:{key}:0")])
+        else:
+            rows.append([InlineKeyboardButton(f"{i} → {'❌' if r['ok'] else '✅'}", callback_data=f"evwr:{eid}:{key}:{0 if r['ok'] else 1}")])
+    if not closed and page == _wq_pages(len(recs), per) - 1:
+        rows.append([InlineKeyboardButton("➡️ Next image", callback_data=f"evwn:{eid}:{img}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows) if rows else None
+
+def _wq_retry_after(e) -> float:
+    d = getattr(e, "retry_after", None)
+    if d is not None:
+        return d.total_seconds() if hasattr(d, "total_seconds") else float(d)
+    m = re.search(r"retry after (\d+)", str(e).lower())
+    if m:
+        return float(m.group(1))
+    s = str(e).lower()
+    return 3.0 if ("too many requests" in s or "timed out" in s or "timeout" in s) else 0.0
+
+async def _wq_board_push(context, eid: str, ev: dict, img: int) -> None:
+    """Create / edit the creator's review message(s) for one image."""
+    global _WQ_RICH_OK
+    g = ev["group"]
+    board = (g.get("wboards") or {}).get(str(img))
+    chat = ev.get("created_by")
+    if not board or not chat:
+        return
+    closed = (g.get("wcur") or {}).get("msg_id") != img
+    bot = context.bot
+    rich = _WQ_RICH_OK and not board.get("no_rich")
+    mode = "rich" if rich else "classic"
+    total = len(_wq_board_parts(g, img)[0])
+    msgs = board.setdefault("msgs", [])
+    for page in range(_wq_pages(total, WQ_RICH_PER_MSG if rich else WQ_CLASSIC_PER_MSG)):
+        if rich:
+            body, markup = _wq_board_rich_html(eid, ev, img, board, closed, page), None
+        else:
+            body, markup = _wq_board_classic(eid, ev, img, board, closed, page)
+        sig = (body, str([[b.callback_data for b in row] for row in markup.inline_keyboard]) if markup else "")
+        mid = msgs[page] if page < len(msgs) else None
+        if mid and _WQ_SIG.get((chat, mid)) == sig:
+            continue
+        try:
+            if mid:
+                if rich:
+                    await _tg_rich_api(bot, "editMessageText", {"chat_id": chat, "message_id": mid, "rich_message": {"html": body}})
+                else:
+                    await bot.edit_message_text(chat_id=chat, message_id=mid, text=body, parse_mode=ParseMode.HTML, reply_markup=markup)
+            else:
+                if rich:
+                    mid = (await _tg_rich_api(bot, "sendRichMessage", {"chat_id": chat, "rich_message": {"html": body}}))["message_id"]
+                else:
+                    mid = (await bot.send_message(chat_id=chat, text=body, parse_mode=ParseMode.HTML, reply_markup=markup)).message_id
+                msgs.append(mid)
+                await _event_persist_safe(context)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                if _wq_retry_after(e):
+                    raise   # the worker waits and redraws
+                print(f"GROUP EVENT ({eid}): review message ({mode}) failed: {e}")
+                gone = "message to edit not found" in str(e).lower()
+                if rich and not gone:   # Telegram refuses this rich message -> this image switches to ordinary messages
+                    board["no_rich"] = True
+                    if not total:
+                        _WQ_RICH_OK = False   # even the empty one was refused: rich messages don't work here at all
+                    for old in msgs:
+                        try:
+                            await bot.delete_message(chat_id=chat, message_id=old)
+                        except Exception:
+                            pass
+                    msgs.clear()
+                    raise _WQRetry()
+                if gone:
+                    del msgs[page:]
+                    raise _WQRetry()
+                raise
+        _WQ_SIG[(chat, mid)] = sig
+
+async def _wq_worker(st: dict, fn, pause: float) -> None:
+    try:
+        while st["dirty"]:
+            st["dirty"] = False
+            try:
+                await fn()
+            except _WQRetry:
+                st["dirty"] = True
+            except Exception as e:
+                wait = _wq_retry_after(e)
+                if wait:   # rate limited: keep it pending and try again, never drop the last update
+                    st["dirty"] = True
+                    await asyncio.sleep(wait)
+                elif "not modified" not in str(e).lower():
+                    print(f"GROUP EVENT: live update failed: {e}")
+            await asyncio.sleep(pause)
+    finally:
+        st["busy"] = False
+
+def _wq_spawn(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _WQ_TASKS.add(t)
+    t.add_done_callback(_WQ_TASKS.discard)
+
+def _wq_coalesce(key, fn, pause: float) -> None:
+    """A burst of requests for the same thing collapses into one call every `pause` seconds."""
+    st = _WQ_BOARD_STATE.setdefault(key, {"busy": False, "dirty": False})
+    st["dirty"] = True
+    if not st["busy"]:
+        st["busy"] = True
+        _wq_spawn(_wq_worker(st, fn, pause))
+
+def _wq_board_request(context, eid: str, img: int) -> None:
+    async def draw():
+        ev = EVENTS.get(eid)
+        if ev and ev.get("group"):
+            await _wq_board_push(context, eid, ev, img)
+    _wq_coalesce(("dm", eid, img), draw, 1.5)
+
+def _wq_buttons_request(context, eid: str, img: int) -> None:
+    async def draw():   # groups allow ~20 edits a minute, so the name buttons update in batches
+        ev = EVENTS.get(eid)
+        g = (ev or {}).get("group")
+        if g:
+            await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=img, reply_markup=_event_wq_markup(g, img))
+    _wq_coalesce(("grp", eid, img), draw, 3.0)
+
+async def _wq_react(context, chat: int, rec: dict) -> None:
+    for attempt in range(8):
+        emo = "❤" if rec.get("ok") else "😢"   # read each time: the verdict may have been flipped meanwhile
+        try:
+            await context.bot.set_message_reaction(chat_id=chat, message_id=rec["reply"], reaction=[ReactionTypeEmoji(emo)])
+            return
+        except Exception as e:
+            wait = _wq_retry_after(e)
+            if not wait:
+                print(f"GROUP EVENT: couldn't react to a written answer: {e}")
+                return
+            await asyncio.sleep(wait + attempt)
 
 async def _event_wq_apply(context, eid: str, ev: dict, key: str, edit_dm: bool = True) -> None:
     """A verdict exists (auto or from the creator): react on the player's reply, refresh the name buttons under
-    the image, refresh the creator's review message, and keep an already-posted final board in sync."""
+    the image, redraw the creator's review message, and keep an already-posted final board in sync."""
     g = ev["group"]
     rec = (g.get("wrecs") or {}).get(key)
     if not rec or rec.get("ok") is None:
         return
-    chat = g["chat_id"]
-    for emo in (("❤", "❤️") if rec["ok"] else ("😢",)):
-        try:
-            await context.bot.set_message_reaction(chat_id=chat, message_id=rec["reply"], reaction=[ReactionTypeEmoji(emo)])
-            break
-        except Exception as e:
-            print(f"GROUP EVENT ({eid}): couldn't react to a written answer: {e}")
-    try:
-        await context.bot.edit_message_reply_markup(chat_id=chat, message_id=rec["img"], reply_markup=_event_wq_markup(g, rec["img"]))
-    except Exception as e:
-        if "not modified" not in str(e).lower():
-            print(f"GROUP EVENT ({eid}): couldn't update the answer buttons: {e}")
-    if edit_dm and rec.get("dm") and ev.get("created_by"):
-        try:
-            await context.bot.edit_message_text(chat_id=ev["created_by"], message_id=rec["dm"], text=_event_wq_review_text(rec),
-                                                parse_mode=ParseMode.HTML, reply_markup=_event_wq_review_markup(eid, key, rec["img"]))
-        except Exception as e:
-            if "not modified" not in str(e).lower():
-                print(f"GROUP EVENT ({eid}): couldn't update the review message: {e}")
+    _wq_spawn(_wq_react(context, g["chat_id"], rec))
+    _wq_buttons_request(context, eid, rec["img"])
+    _wq_board_request(context, eid, rec["img"])
     if g.get("status") == "done":
         await _event_group_refresh_board(context, ev)
     await _event_persist_safe(context)
@@ -14449,12 +14629,11 @@ async def _event_group_send_written(context, eid: str, ev: dict, w: dict) -> Non
     g["wcur"] = {"msg_id": msg.message_id, "chat_id": chat, "sent_at": now, "n": g["w_seen"],
                  "ends_at": now + max(EVENT_GROUP_WRITTEN_SECONDS_MIN, int(g.get("seconds") or 30)),   # only used if nobody can press Next
                  "w": {"content": content}}
+    if ev.get("created_by"):   # the creator's ONE review message for this image (answers + ✅ / ❌ inside it)
+        g.setdefault("wboards", {})[str(msg.message_id)] = {"mid": None, "mode": None, "n": g["w_seen"], "ans": content}
     await _event_persist_safe(context)
-    await _event_group_notify_creator(
-        context, ev,
-        f"🖼 <b>صورة {g['w_seen']}/{_event_written_count(ev)}</b> اتبعتت في الجروب — <b>{html.escape(ev['name'])}</b>\\n"
-        "إجابات الطلبة هتوصلك هنا عشان تراجعها (✅ / ❌). دوس ➡️ لما تحب تكمل.",
-        InlineKeyboardMarkup([[InlineKeyboardButton("➡️ Next image", callback_data=f"evwn:{eid}:{msg.message_id}")]]))
+    if ev.get("created_by"):
+        _wq_board_request(context, eid, msg.message_id)
 
 async def event_group_written_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A player replies, in the group, to the written question currently on screen. Only their first reply counts."""
@@ -14471,6 +14650,7 @@ async def event_group_written_reply(update: Update, context: ContextTypes.DEFAUL
     eid, ev = hit
     g = ev["group"]
     uid = msg.from_user.id
+    got_at = time.time()
     lock = _EVENT_WQ_LOCKS.setdefault(eid, asyncio.Lock())
     async with lock:
         wc = g.get("wcur")
@@ -14483,18 +14663,12 @@ async def event_group_written_reply(update: Update, context: ContextTypes.DEFAUL
         auto = _event_written_match(wc["w"], msg.text) if content else None   # None = the creator decides
         rec = {"uid": uid, "name": _event_wq_player_name(msg.from_user), "tg": (msg.from_user.full_name or "?"),
                "reg": has_nickname(uid), "ok": auto, "img": rid, "reply": msg.message_id, "text": msg.text[:300],
-               "secs": round(max(0.0, time.time() - float(wc["sent_at"])), 1), "n": wc["n"], "ans": content}
+               "secs": round(max(0.0, got_at - float(wc["sent_at"])), 3), "n": wc["n"], "ans": content}
         g["wrecs"][key] = rec
-        if ev.get("created_by"):
-            try:
-                sent = await context.bot.send_message(chat_id=ev["created_by"], text=_event_wq_review_text(rec), parse_mode=ParseMode.HTML,
-                                                      reply_markup=_event_wq_review_markup(eid, key, rid))
-                rec["dm"] = sent.message_id
-            except Exception as e:
-                print(f"GROUP EVENT ({eid}): couldn't DM the creator a written answer: {e}")
         if auto is not None:
-            await _event_wq_apply(context, eid, ev, key, edit_dm=False)
+            await _event_wq_apply(context, eid, ev, key)
         else:
+            _wq_board_request(context, eid, rid)
             await _event_persist_safe(context)
 
 async def event_group_written_verdict_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -14544,6 +14718,7 @@ async def event_group_written_next_cb(update: Update, context: ContextTypes.DEFA
             return
         g["wcur"], g["w_i"], g["next_at"] = None, int(g.get("w_i") or 0) + 1, time.time()
         await _event_persist_safe(context)
+    _wq_board_request(context, eid, int(img))   # redraw it as closed (no Next button)
     await q.answer("➡️ بنكمل…")
 
 async def event_group_written_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -16705,6 +16880,61 @@ def _event_ensure_ids(ev: dict) -> None:
             q["id"] = nxt
             nxt += 1
     ev["next_qid"] = nxt
+    # ✍️ written entries need their own stable handle for /edit_event
+    written = [w for q in qs for w in (q.get("written") or [])] + list(ev.get("written_end") or [])
+    wnxt = max([w["wid"] for w in written if isinstance(w.get("wid"), int)] + [0]) + 1
+    wnxt = max(wnxt, ev.get("next_wid", 1))
+    for w in written:
+        if not isinstance(w.get("wid"), int):
+            w["wid"] = wnxt
+            wnxt += 1
+    ev["next_wid"] = wnxt
+
+def _event_items(ev: dict) -> list:
+    """Everything the event shows, in RUN ORDER: ("w", written) / ("q", poll)."""
+    out = []
+    for q in ev.get("questions") or []:
+        out += [("w", w) for w in (q.get("written") or [])]
+        out.append(("q", q))
+    out += [("w", w) for w in (ev.get("written_end") or [])]
+    return out
+
+def _event_item_number(ev: dict, obj: dict) -> int:
+    return next((i for i, (_, o) in enumerate(_event_items(ev), 1) if o is obj), 1)
+
+def _event_find_written(ev: dict, wid: int):
+    """(the list that holds it, the entry) or (None, None)."""
+    for lst in [q.get("written") for q in ev.get("questions") or []] + [ev.get("written_end")]:
+        for w in lst or []:
+            if w.get("wid") == wid:
+                return lst, w
+    return None, None
+
+def _event_written_label(w: dict) -> str:
+    title = "" if w.get("untitled") else (w.get("title") or "")
+    text = title or w.get("content") or ""
+    return " ".join(text.split()) or "(صورة من غير كلام)"
+
+def _event_written_text(ev: dict, w: dict) -> str:
+    title = "" if w.get("untitled") else (w.get("title") or "").strip()
+    content = (w.get("content") or "").strip()
+    return (f"✍️ <b>{html.escape(ev['name'])}</b> — سؤال مكتوب {_event_item_number(ev, w)}/{len(_event_items(ev))}\n\n"
+            + ("🖼 فيه صورة\n" if (w.get("image") or {}).get("file_id") else "")
+            + f"❓ {html.escape(title[:1500]) if title else '—'}\n"
+            + f"🔑 الإجابة: {html.escape(content[:1500]) if content else 'مفيش (هتراجعها بنفسك)'}"
+            + "\n\nاختار الإجراء:")
+
+def _event_written_markup(eid: str, ev: dict, w: dict) -> InlineKeyboardMarkup:
+    wid = w["wid"]
+    rows = [[InlineKeyboardButton("🔑 Answer", callback_data=f"evta_wa:{eid}:{wid}"),
+             InlineKeyboardButton("✏️ Text / caption", callback_data=f"evta_wt:{eid}:{wid}")],
+            [InlineKeyboardButton("🔄 Replace all", callback_data=f"evta_wr:{eid}:{wid}")]]
+    if (w.get("image") or {}).get("file_id"):
+        rows[1].append(InlineKeyboardButton("🖼 Show image", callback_data=f"evta_wimg:{eid}:{wid}"))
+    rows.append([InlineKeyboardButton("🗑 Delete", callback_data=f"evta_wd:{eid}:{wid}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع للأسئلة",
+                                      callback_data=f"evta_ql:{eid}:{(_event_item_number(ev, w) - 1) // EVENT_PAGE_SIZE}:a")])
+    return InlineKeyboardMarkup(rows)
 
 def _event_new_qid(ev: dict) -> int:
     _event_ensure_ids(ev)
@@ -16725,6 +16955,7 @@ async def _event_persist(context) -> None:
     await backup_sessions_to_channel(context)
 
 def _event_q_text(ev: dict, q: dict, pos: int) -> str:
+    pos = _event_item_number(ev, q) - 1   # same number as in the list (written ones count too)
     opts = "\n".join(
         f"{'✅' if i == q['correct'] else '▫️'} {string.ascii_uppercase[i]}) {html.escape(o)}"
         for i, o in enumerate(q["options"])
@@ -16738,7 +16969,7 @@ def _event_q_text(ev: dict, q: dict, pos: int) -> str:
         att.append(f"✍️ {len(q['written'])} written (قبله)")
     expl = f"\n💬 {html.escape(q['explanation'])}" if q.get("explanation") else ""
     return (
-        f"✏️ <b>{html.escape(ev['name'])}</b> — سؤال {pos + 1}/{len(ev['questions'])}\n\n"
+        f"✏️ <b>{html.escape(ev['name'])}</b> — سؤال {pos + 1}/{len(_event_items(ev))}\n\n"
         f"❓ {html.escape(q['question'])}\n\n{opts}{expl}"
         + (f"\n\n📎 {' + '.join(att)}" if att else "")
         + f"\n\n⏱ التايمر: {_event_q_timer_label(ev, q)}"
@@ -16764,7 +16995,7 @@ def _event_q_markup(eid: str, q: dict) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton("➕ Insert new poll after", callback_data=f"evta_ins:{eid}:{qid}"),
                  InlineKeyboardButton("🗑 Delete", callback_data=f"evta_qd:{eid}:{qid}")])
     _ev = EVENTS.get(eid)
-    _pos = _event_find(_ev, qid)[0] if _ev else None
+    _pos = _event_item_number(_ev, q) - 1 if _ev else None
     rows.append([InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"evta_ql:{eid}:{(_pos or 0) // EVENT_PAGE_SIZE}:a")])
     return InlineKeyboardMarkup(rows)
 
@@ -16825,13 +17056,16 @@ def _event_menu_view(eid: str, ev: dict):
 def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
     """The main /edit_event screen: a numbered list of the event's questions (with each custom timer)
     and one number button per question to open it. mode "a" = all, "s" = search results."""
-    qs = ev["questions"]
-    items = list(enumerate(qs))
+    _event_ensure_ids(ev)
+    items = list(enumerate(_event_items(ev)))
     title = "📋 الأسئلة"
     if mode == "s":
         srch = EVENT_SEARCH.get(uid) or {}
         keep = set(srch.get("qids") or [])
-        items = [(i, q) for i, q in items if q["id"] in keep]
+        needle = (srch.get("query") or "").lower()
+        items = [(i, (k, o)) for i, (k, o) in items
+                 if (k == "q" and o["id"] in keep)
+                 or (k == "w" and needle and needle in f"{o.get('title') or ''} {o.get('content') or ''}".lower())]
         title = f"🔎 نتايج «{html.escape(srch.get('query', ''))}»"
     pages = max(1, -(-len(items) // EVENT_PAGE_SIZE))
     page = max(0, min(page, pages - 1))
@@ -16842,15 +17076,17 @@ def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
     if ev.get("group"):
         head += f"\n⏱ التايمر الافتراضي: {int(ev['group']['seconds'])}s"
     if _event_written_count(ev):
-        head += f"\n✍️ {_event_written_count(ev)} سؤال مكتوب (من غير Poll)"
+        head += f"\n✍️ منهم {_event_written_count(ev)} مكتوب"
     if pages > 1:
         head += f"\nصفحة {page + 1}/{pages}"
     lines = []
-    for i, q in chunk:
-        snip = " ".join((q.get("question") or "").split())
+    for i, (kind, q) in chunk:
+        snip = _event_written_label(q) if kind == "w" else " ".join((q.get("question") or "").split())
         snip = snip[:70] + ("…" if len(snip) > 70 else "")
         tags = []
-        if _event_q_timer(q):
+        if kind == "w":
+            tags.append("✍️")
+        elif _event_q_timer(q):
             tags.append(f"⏱{_event_q_timer(q)}s")
         if q.get("free"):
             tags.append("🎁")
@@ -16864,8 +17100,9 @@ def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
         text += "\n\nاضغط على رقم السؤال عشان تفتحه 👇"
 
     rows, row = [], []
-    for i, q in chunk:
-        row.append(InlineKeyboardButton(str(i + 1), callback_data=f"evta_qs:{eid}:{q['id']}"))
+    for i, (kind, q) in chunk:
+        row.append(InlineKeyboardButton(f"{i + 1}✍️" if kind == "w" else str(i + 1),
+                                        callback_data=f"evta_ws:{eid}:{q['wid']}" if kind == "w" else f"evta_qs:{eid}:{q['id']}"))
         if len(row) == 5:
             rows.append(row)
             row = []
@@ -16985,7 +17222,7 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "evta_lb", "evta_purge", "evta_purgeok",
         "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl", "evta_rvt",
         "evta_gst", "evta_gsp", "evta_gsc", "evta_gcf",
-        "evta_em", "evta_free", "evta_bon", "evta_shuf", "evta_shufy", "evta_tm", "evta_tms", "evta_tmc", "evta_tall", "evta_tma", "evta_tallc",
+        "evta_em", "evta_ws", "evta_wa", "evta_wt", "evta_wr", "evta_wimg", "evta_wd", "evta_wdok", "evta_free", "evta_bon", "evta_shuf", "evta_shufy", "evta_tm", "evta_tms", "evta_tmc", "evta_tall", "evta_tma", "evta_tallc",
     }:
         return False
 
@@ -17130,13 +17367,20 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if q is None:
             await show_q(qid)
             return True
-        if ev.get("live") and len(ev["questions"]) <= 1:
-            await send("⚠️ ده آخر سؤال في Event شغال — مينفعش يفضل فاضي. ضيف سؤال تاني الأول أو اقفله بـ /event_end.",
+        if ev.get("live") and len(_event_items(ev)) <= 1:
+            await send("⚠️ مفيش أي حاجة تانية في الـ Event — لو عايز تشيله اقفله بـ /event_end.",
                        InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"evta_qs:{eid}:{qid}")]]))
             return True
+        _number = _event_item_number(ev, q) - 1
+        keep_written = q.get("written") or []
         ev["questions"].pop(pos)
+        if keep_written:   # the written ones that sat before this poll stay: move them to the same spot
+            if pos < len(ev["questions"]):
+                ev["questions"][pos]["written"] = keep_written + (ev["questions"][pos].get("written") or [])
+            else:
+                ev["written_end"] = keep_written + (ev.get("written_end") or [])
         await _event_persist(context)
-        text, markup = _event_list_view(uid, eid, ev, pos // EVENT_PAGE_SIZE, "a")
+        text, markup = _event_list_view(uid, eid, ev, _number // EVENT_PAGE_SIZE, "a")
         await send("🗑 اتمسح السؤال.\n\n" + text, markup)
         return True
 
@@ -17150,6 +17394,45 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if row:
             rows.append(row)
         return rows
+
+    if cmd in ("evta_ws", "evta_wa", "evta_wt", "evta_wr", "evta_wimg", "evta_wd", "evta_wdok"):   # ✍️ one written question
+        AWAITING_EVENT_EDIT.pop(uid, None)
+        _event_ensure_ids(ev)
+        wid = qid_of(2)
+        holder, w = _event_find_written(ev, wid)
+        if w is None:
+            text, markup = _event_list_view(uid, eid, ev, 0, "a")
+            await send("⚠️ السؤال المكتوب ده مش موجود دلوقتي.\n\n" + text, markup)
+            return True
+        cancel = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"evta_ws:{eid}:{wid}")]])
+        if cmd == "evta_ws":
+            await send(_event_written_text(ev, w), _event_written_markup(eid, ev, w))
+        elif cmd == "evta_wimg":
+            try:
+                await context.bot.send_photo(chat_id=uid, photo=w["image"]["file_id"])
+            except Exception as e:
+                await send(f"⚠️ معرفتش أبعت الصورة: {html.escape(str(e))}", cancel)
+        elif cmd in ("evta_wa", "evta_wt", "evta_wr"):
+            AWAITING_EVENT_EDIT[uid] = {"kind": cmd[5:], "eid": eid, "qid": wid}
+            prompt = {"evta_wa": "🔑 ابعت الإجابة الصح (كل إجابة مقبولة في سطر)، أو <code>-</code> عشان تشيلها وتراجع بنفسك:",
+                      "evta_wt": "✏️ ابعت نص السؤال / الـ caption، أو <code>-</code> عشان تشيله (للصور بس):",
+                      "evta_wr": "🔄 ابعت السؤال المكتوب من جديد: صورة (بـ caption أو من غيره)، أو نص فيه الإجابة متغطية Spoiler (أو <code>||الإجابة||</code>):"}[cmd]
+            await send(prompt, cancel)
+        elif (ev.get("group") or {}).get("status") == "running":
+            await send("⏳ الـ Event شغال دلوقتي في الجروب — اوقفه الأول وبعدين امسح.", cancel)
+        elif cmd == "evta_wd":
+            await send(f"🗑 تمسح السؤال المكتوب ده؟\n\n✍️ {html.escape(_event_written_label(w)[:300])}",
+                       InlineKeyboardMarkup([[InlineKeyboardButton("✅ أيوه، امسحه", callback_data=f"evta_wdok:{eid}:{wid}"),
+                                              InlineKeyboardButton("↩️ لأ", callback_data=f"evta_ws:{eid}:{wid}")]]))
+        elif ev.get("live") and len(_event_items(ev)) <= 1:
+            await send("⚠️ مفيش أي حاجة تانية في الـ Event — لو عايز تشيله اقفله بـ /event_end.", cancel)
+        else:
+            number = _event_item_number(ev, w) - 1
+            holder.remove(w)
+            await _event_persist(context)
+            text, markup = _event_list_view(uid, eid, ev, number // EVENT_PAGE_SIZE, "a")
+            await send("🗑 اتمسح السؤال المكتوب.\n\n" + text, markup)
+        return True
 
     if cmd in ("evta_shuf", "evta_shufy"):   # 🔀 random order for every question (each keeps its own slides / case / image / timer)
         back = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"evta_ev:{eid}")]])
@@ -17618,6 +17901,10 @@ async def _event_apply_text_edit(update: Update, context: ContextTypes.DEFAULT_T
                     parse_mode=ParseMode.HTML, reply_markup=m)
         return
 
+    if kind in ("wa", "wt", "wr"):
+        await _event_apply_written_edit(update, context, ee, ev, text)
+        return
+
     pos, q = _event_find(ev, ee["qid"])
     if q is None:
         await reply("⚠️ السؤال ده مش موجود دلوقتي.")
@@ -17674,6 +17961,57 @@ async def _event_apply_text_edit(update: Update, context: ContextTypes.DEFAULT_T
         parse_mode=ParseMode.HTML, reply_markup=_event_q_markup(eid, q),
     )
 
+async def _event_apply_written_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, ee: dict, ev: dict, text: str | None) -> None:
+    """Typed answer / text ("wa" / "wt") or a whole new message, text or photo ("wr"), for one written entry."""
+    uid, eid, kind = update.effective_user.id, ee["eid"], ee["kind"]
+    msg = update.message
+    _, w = _event_find_written(ev, ee["qid"])
+    if w is None:
+        await msg.reply_text("⚠️ السؤال المكتوب ده مش موجود دلوقتي.")
+        return
+    has_image = bool((w.get("image") or {}).get("file_id"))
+
+    async def retry(why: str):
+        AWAITING_EVENT_EDIT[uid] = ee
+        await msg.reply_text(why)
+
+    if kind == "wr":
+        photo = msg.photo[-1] if msg.photo else None
+        if photo:
+            raw = extract_written_photo_raw(msg) or {"title": (msg.caption or "").strip(), "content": "", "text": None,
+                                                     "entities": None}
+            raw["untitled"] = not (msg.caption or "").strip() or not raw.get("title")
+            raw["image"] = {"file_id": photo.file_id, "spoiler": bool(getattr(msg, "has_media_spoiler", False))}
+        else:
+            raw = extract_spoiler_message_raw(msg)
+            if not raw:
+                await retry("⚠️ ابعت صورة، أو نص فيه الإجابة متغطية Spoiler (أو ||الإجابة||).")
+                return
+            raw["untitled"] = False
+            w.pop("image", None)
+        w.update(raw)
+    else:
+        value = (text or "").strip()
+        if not value:
+            await retry("⚠️ ابعت نص.")
+            return
+        value = "" if value == "-" else value
+        old_title, old_content = (w.get("title") or "").strip(), (w.get("content") or "").strip()
+        if kind == "wa":
+            if old_title and old_title in old_content:   # the title was only the hidden text: don't leave the old answer showing
+                w["title"], w["untitled"] = ("", True) if has_image else ("✍️", False)
+            w["content"] = value
+        else:
+            if not value and not has_image:
+                await retry("⚠️ السؤال اللي من غير صورة لازم يكون ليه نص.")
+                return
+            w["title"], w["untitled"] = value, not value
+        w.pop("text", None)        # re-rendered from title + hidden answer from now on
+        w.pop("entities", None)
+    await _event_persist(context)
+    await msg.reply_text("✅ اتعدل.\n\n" + _event_written_text(ev, w), parse_mode=ParseMode.HTML,
+                         reply_markup=_event_written_markup(eid, ev, w))
+
 async def _event_apply_image_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, ee: dict) -> None:
     uid, eid = update.effective_user.id, ee["eid"]
     ev = EVENTS.get(eid)
@@ -17681,6 +18019,9 @@ async def _event_apply_image_edit(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text("⚠️ الـ Event ده اتقفل أو مش في صلاحياتك.")
         return
     _event_ensure_ids(ev)
+    if ee["kind"] == "wr":
+        await _event_apply_written_edit(update, context, ee, ev, None)
+        return
     pos, q = _event_find(ev, ee["qid"])
     photo = update.message.photo[-1] if update.message.photo else None
     if q is None or photo is None:
