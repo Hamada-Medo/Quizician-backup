@@ -17218,7 +17218,7 @@ def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
                      InlineKeyboardButton("🔎 Search", callback_data=f"evta_srch:{eid}")])
         rows.append([InlineKeyboardButton("⏱ Timer للكل", callback_data=f"evta_tall:{eid}"),
                      InlineKeyboardButton("🔀 Questions", callback_data=f"evta_shuf:{eid}")])
-        if qs:
+        if ev.get("questions"):
             rows.append([InlineKeyboardButton("🔀 Shuffle answers", callback_data=f"evta_sha:{eid}")])
         rows.append([InlineKeyboardButton("⚙️ Event settings", callback_data=f"evta_em:{eid}")])
         if not ev.get("live") and _event_has_items(ev):
