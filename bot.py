@@ -15193,6 +15193,60 @@ def _event_rank(ev: dict, limit: int | None = EVENT_LB_USER_ROWS) -> list:
     rows.sort(key=lambda r: (-r["correct"], r["duration"]))
     return rows if limit is None else rows[:limit]
 
+def _event_tries(ev: dict, user_id: int) -> int:
+    """How many times this user has played the event (the live group game counts as one)."""
+    n = (ev.get("tries") or {}).get(str(user_id))
+    if n is None:
+        n = 1 if str(user_id) in (ev.get("results") or {}) else 0
+    return int(n)
+
+def _event_convert_from_group(ev: dict, grading: str) -> None:
+    """A played (or unplayed) group event becomes a normal DM event anyone in the year can retry.
+    Group scores stay on the board; the group settings are archived in ev["group_archive"]."""
+    g = ev.get("group") or {}
+    hidden = set(ev.get("lb_hidden") or [])
+    ev["pre_convert"] = {   # for ↩️ undo
+        "results": {k: dict(v) for k, v in (ev.get("results") or {}).items()},
+        "tries": dict(ev.get("tries") or {}), "grading": ev.get("grading"), "attempts": ev.get("attempts"),
+    }
+    results, tries = ev.setdefault("results", {}), ev.setdefault("tries", {})
+    total = int(g.get("total") or 0)
+    reviewed = {int(r["uid"]) for r in (g.get("wrecs") or {}).values()}
+    for r in (_event_group_rank(ev, with_bonus=False) if g.get("status") == "done" else []):
+        uid = r["user_id"]
+        tries.setdefault(str(uid), 1)
+        if not r.get("reg") or uid in hidden:
+            continue
+        old = results.get(str(uid))
+        if old is None:
+            results[str(uid)] = {"user_id": uid, "name": r["name"], "correct": r["correct"], "answered": r["answered"],
+                                 "total": total, "duration": r["duration"], "wrong": []}
+        elif uid in reviewed and int(tries.get(str(uid)) or 1) <= 1:   # written verdicts changed after the game (not a retry score)
+            old["correct"], old["duration"] = r["correct"], r["duration"]
+    ev["group_archive"] = ev.pop("group", None)
+    ev["grading"] = grading
+    ev["attempts"] = "unlocked"
+
+def _event_revert_to_group(ev: dict, eid: str, restore_board: bool) -> None:
+    """↩️ Undo _event_convert_from_group: it is a group event again (with its old settings and collected answers).
+    restore_board=True also puts the leaderboard and retry counts back to how they were before converting."""
+    g = ev.pop("group_archive", None)
+    if not g:
+        return
+    g["start_at"] = None   # a scheduled time that has passed must not fire by itself
+    g["cur"], g["wcur"] = None, None
+    snap = ev.pop("pre_convert", None) or {}
+    ev["group"] = g
+    ev["grading"] = snap.get("grading") or "group"
+    ev["attempts"] = snap.get("attempts") or "unlocked"
+    if restore_board and snap:
+        hidden = {str(u) for u in (ev.get("lb_hidden") or [])}   # people removed since then stay removed
+        ev["results"] = {k: v for k, v in (snap.get("results") or {}).items() if k not in hidden}
+        ev["tries"] = snap.get("tries") or {}
+    # DM runs still in the middle of it are closed, so they can't write onto a group event
+    for uid in [u for u, s in EVENT_SESSIONS.items() if s.get("eid") == eid]:
+        EVENT_SESSIONS.pop(uid, None)
+
 def _event_leaderboard_text(ev: dict, page: int = 0, viewer: int | None = None) -> tuple:
     """(text, page, pages) for one 0-based page of the event's board. When the
     viewer is on the board their own rank is added at the bottom."""
@@ -15207,7 +15261,8 @@ def _event_leaderboard_text(ev: dict, page: int = 0, viewer: int | None = None) 
     lines = [title, ""]
     for i, r in enumerate(ranked[p_start:p_end], p_start):
         lines.append(_lb_row(i, r["name"], r["user_id"],
-                             f"{r['correct']}/{r['total']} · ⏱️ {_format_duration(r['duration'])}"))
+                             f"{r['correct']}/{r['total']} · ⏱️ {_format_duration(r['duration'])}"
+                             + ("" if _event_is_once(ev) else f" · 🔁 {max(0, _event_tries(ev, r['user_id']) - 1)}")))
     lines += ["", f"👥 {len(ranked)} خلصوه"]
     if viewer is not None:
         pos = next((i for i, r in enumerate(ranked, 1) if r["user_id"] == viewer), None)
@@ -16009,6 +16064,8 @@ async def _event_user_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "grading": "end" if ev.get("grading") in ("end", "timed") else "live",
     }
     EVENT_SESSIONS[uid] = s
+    ev.setdefault("tries", {})[str(uid)] = _event_tries(ev, uid) + 1
+    await _event_persist_safe(context)
     await query.edit_message_text(
         f"<b>{html.escape(ev['name'])}</b> — "
         + (f"{n_polls} سؤال" if n_polls else "")
@@ -16936,6 +16993,37 @@ def _event_written_markup(eid: str, ev: dict, w: dict) -> InlineKeyboardMarkup:
                                       callback_data=f"evta_ql:{eid}:{(_event_item_number(ev, w) - 1) // EVENT_PAGE_SIZE}:a")])
     return InlineKeyboardMarkup(rows)
 
+_OPT_STAYS_PUT = re.compile(r"(all|none|any|both)\s+(of\s+)?(the\s+)?(above|these|previous)|كل ما سبق|جميع ما سبق|لا شي[ءئ] مما سبق", re.I)
+_OPT_NAMES_LETTERS = re.compile(r"^\s*(both|either|neither|only)?\s*\(?[a-l]\)?(\s*(,|and|&|or|nor|\+)\s*\(?[a-l]\)?)+\s*(only|are correct|are true)?\s*\.?\s*$", re.I)
+
+def _event_shuffle_answers(ev: dict, q: dict) -> bool:
+    """Random order for one question's choices; the correct one (and answers already collected in the group)
+    move with their text. "All / none of the above" stay where they are. False = left alone (an option like
+    "A and B" names letters, or there's nothing to move)."""
+    opts = q.get("options") or []
+    if any(_OPT_NAMES_LETTERS.search(o) for o in opts):
+        return False
+    movable = [i for i, o in enumerate(opts) if not _OPT_STAYS_PUT.search(o)]
+    if len(movable) < 2:
+        return False
+    order = movable[:]
+    random.shuffle(order)
+    if order == movable:
+        order = order[1:] + order[:1]
+    perm = list(range(len(opts)))            # new position -> old index
+    for pos, old in zip(movable, order):
+        perm[pos] = old
+    moved = {old: new for new, old in enumerate(perm)}
+    q["options"] = [opts[i] for i in perm]
+    q["correct"] = moved.get(q.get("correct"), q.get("correct"))
+    for a in ((ev.get("group") or {}).get("answers") or {}).values():
+        pair = (a.get("ans") or {}).get(str(q.get("id")))
+        if pair:
+            pair = list(pair)
+            pair[0] = moved.get(pair[0], pair[0])
+            a["ans"][str(q.get("id"))] = pair
+    return True
+
 def _event_new_qid(ev: dict) -> int:
     _event_ensure_ids(ev)
     qid = ev["next_qid"]
@@ -16987,6 +17075,7 @@ def _event_q_markup(eid: str, q: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📝 Case study", callback_data=f"evta_ed:c:{eid}:{qid}"),
          InlineKeyboardButton("🖼 Image", callback_data=f"evta_ed:i:{eid}:{qid}")],
     ]
+    rows.append([InlineKeyboardButton("🔀 Shuffle answers", callback_data=f"evta_sho:{eid}:{qid}")])
     _t = _event_q_timer(q)
     rows.append([InlineKeyboardButton(f"⏱ Timer: {f'{_t}s' if _t else 'default'}", callback_data=f"evta_tm:{eid}:{qid}"),
                  InlineKeyboardButton("🎁 Free point: ON ✅" if q.get("free") else "🎁 Free point: OFF", callback_data=f"evta_free:{eid}:{qid}")])
@@ -17039,6 +17128,13 @@ def _event_menu_view(eid: str, ev: dict):
         else:
             rows.append([InlineKeyboardButton("▶️ Start in group" if _gs == "idle" else "🔁 Run again", callback_data=f"evta_gst:{eid}"),
                          InlineKeyboardButton("⏰ Schedule start", callback_data=f"evta_gsc:{eid}")])
+    if ev.get("group") and ev.get("live") and ev["group"].get("status") != "running":
+        rows.append([InlineKeyboardButton("⚡ حوّله لإعادة في الخاص", callback_data=f"evta_cv:{eid}")])
+    if ev.get("group_archive"):
+        _other = "end" if (ev.get("grading") or "live") == "live" else "live"
+        rows.append([InlineKeyboardButton("🔁 خليه " + ("🏁 في الآخر" if _other == "end" else "⚡ أول بأول"),
+                                          callback_data=f"evta_cvm:{eid}:{_other}")])
+        rows.append([InlineKeyboardButton("↩️ رجّعه Event جروب", callback_data=f"evta_uv:{eid}")])
     rows.append([InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"evta_ev:{eid}")])
     text = (
         f"<b>{html.escape(ev['name'])}</b>\n"
@@ -17121,7 +17217,9 @@ def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
         rows.append([InlineKeyboardButton("➕ Add questions", callback_data=f"evta_add:{eid}"),
                      InlineKeyboardButton("🔎 Search", callback_data=f"evta_srch:{eid}")])
         rows.append([InlineKeyboardButton("⏱ Timer للكل", callback_data=f"evta_tall:{eid}"),
-                     InlineKeyboardButton("🔀 Randomize", callback_data=f"evta_shuf:{eid}")])
+                     InlineKeyboardButton("🔀 Questions", callback_data=f"evta_shuf:{eid}")])
+        if qs:
+            rows.append([InlineKeyboardButton("🔀 Shuffle answers", callback_data=f"evta_sha:{eid}")])
         rows.append([InlineKeyboardButton("⚙️ Event settings", callback_data=f"evta_em:{eid}")])
         if not ev.get("live") and _event_has_items(ev):
             rows.append([InlineKeyboardButton("🚀 Publish", callback_data=f"evta_pubd:{eid}")])
@@ -17222,7 +17320,7 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "evta_lb", "evta_purge", "evta_purgeok",
         "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl", "evta_rvt",
         "evta_gst", "evta_gsp", "evta_gsc", "evta_gcf",
-        "evta_em", "evta_ws", "evta_wa", "evta_wt", "evta_wr", "evta_wimg", "evta_wd", "evta_wdok", "evta_free", "evta_bon", "evta_shuf", "evta_shufy", "evta_tm", "evta_tms", "evta_tmc", "evta_tall", "evta_tma", "evta_tallc",
+        "evta_em", "evta_ws", "evta_wa", "evta_wt", "evta_wr", "evta_wimg", "evta_wd", "evta_wdok", "evta_free", "evta_bon", "evta_shuf", "evta_shufy", "evta_cv", "evta_cvy", "evta_cvm", "evta_uv", "evta_uvy", "evta_sho", "evta_sha", "evta_shay", "evta_tm", "evta_tms", "evta_tmc", "evta_tall", "evta_tma", "evta_tallc",
     }:
         return False
 
@@ -17432,6 +17530,93 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             await _event_persist(context)
             text, markup = _event_list_view(uid, eid, ev, number // EVENT_PAGE_SIZE, "a")
             await send("🗑 اتمسح السؤال المكتوب.\n\n" + text, markup)
+        return True
+
+    if cmd == "evta_cvm":   # switch a converted event between أول بأول and في الآخر
+        if ev.get("group_archive"):
+            ev["grading"] = "end" if query.data.endswith(":end") else "live"
+            await _event_persist(context)
+        text, markup = _event_menu_view(eid, ev)
+        await send(text, markup)
+        return True
+
+    if cmd in ("evta_uv", "evta_uvy"):   # ↩️ undo the conversion
+        if not ev.get("group_archive"):
+            text, markup = _event_menu_view(eid, ev)
+            await send(text, markup)
+            return True
+        if cmd == "evta_uv":
+            rows = [[InlineKeyboardButton("↩️ رجّعه وسيب درجات الإعادة", callback_data=f"evta_uvy:{eid}:keep")]]
+            if ev.get("pre_convert"):
+                rows.append([InlineKeyboardButton("⏪ رجّعه بالـ leaderboard القديم", callback_data=f"evta_uvy:{eid}:old")])
+            rows.append([InlineKeyboardButton("❌ لأ", callback_data=f"evta_em:{eid}")])
+            await send(f"↩️ <b>ترجّع {html.escape(ev['name'])} Event جروب؟</b>\n\n"
+                       "هيختفي من الخاص، وأي حد بيحله دلوقتي هيتقفل عليه.\n"
+                       "• سيب درجات الإعادة: الـ leaderboard يفضل زي ما هو دلوقتي.\n"
+                       "• الـ leaderboard القديم: يرجع زي ما كان قبل التحويل، ودرجات الإعادة تتمسح.",
+                       InlineKeyboardMarkup(rows))
+            return True
+        _event_revert_to_group(ev, eid, restore_board=query.data.endswith(":old"))
+        await _event_persist(context)
+        text, markup = _event_menu_view(eid, ev)
+        await send("↩️ رجع Event جروب.\n\n" + text, markup)
+        return True
+
+    if cmd in ("evta_cv", "evta_cvy"):   # group event -> normal DM event (retry after the live game)
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"evta_em:{eid}")]])
+        g = ev.get("group")
+        if not g or not ev.get("live") or g.get("status") == "running":
+            await send("⚠️ التحويل بيتم على Event جروب منشور ومش شغال دلوقتي.", back)
+            return True
+        if cmd == "evta_cv":
+            pending = sum(1 for r in (g.get("wrecs") or {}).values() if r.get("ok") is None)
+            await send(
+                f"⚡ <b>تحويل {html.escape(ev['name'])}</b>\n\n"
+                "هيبقى متاح في الخاص لطلبة السنة يعيدوه براحتهم. درجات الجروب هتفضل على الـ leaderboard. "
+                "تقدر ترجّعه Event جروب في أي وقت."
+                + (f"\n\n⚠️ فيه {pending} إجابة مكتوبة لسه من غير حكم — راجعها قبل التحويل." if pending else "")
+                + "\n\nاختار طريقة التصحيح:",
+                InlineKeyboardMarkup([[InlineKeyboardButton("⚡ أول بأول", callback_data=f"evta_cvy:{eid}:live")],
+                                      [InlineKeyboardButton("🏁 في الآخر", callback_data=f"evta_cvy:{eid}:end")],
+                                      [InlineKeyboardButton("❌ لأ", callback_data=f"evta_em:{eid}")]]))
+            return True
+        grading = "end" if query.data.endswith(":end") else "live"
+        await _event_group_unmute_all(context, ev)
+        _event_convert_from_group(ev, grading)
+        await _event_persist(context)
+        text, markup = _event_menu_view(eid, ev)
+        await send("✅ اتحوّل — دلوقتي متاح للإعادة في الخاص.\n\n" + text, markup)
+        return True
+
+    if cmd in ("evta_sho", "evta_sha", "evta_shay"):   # 🔀 shuffle the choices (one question, or all)
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=f"evta_ev:{eid}")]])
+        if (ev.get("group") or {}).get("status") == "running":
+            await send("⏳ الـ Event شغال دلوقتي في الجروب — اوقفه الأول وبعدين اخلط الاختيارات.", back)
+            return True
+        if cmd == "evta_sho":
+            qid = qid_of(2)
+            pos, q = _event_find(ev, qid)
+            if q is None:
+                await show_q(qid)
+                return True
+            if _event_shuffle_answers(ev, q):
+                await _event_persist(context)
+                await send("🔀 الاختيارات اتخلطت.\n\n" + _event_q_text(ev, q, pos), _event_q_markup(eid, q))
+            else:
+                await send("ℹ️ سيبتها زي ما هي: فيه اختيار بيشاور على حروف (زي A and B) أو مفيش حاجة تتحرك.\n\n"
+                           + _event_q_text(ev, q, pos), _event_q_markup(eid, q))
+            return True
+        if cmd == "evta_sha":
+            await send(f"🔀 تخلط اختيارات <b>كل</b> الأسئلة ({len(ev['questions'])}) في {html.escape(ev['name'])}؟\n"
+                       "الإجابة الصح بتتحرك مع اختيارها. لو فيه explanation بيذكر حروف، راجعه بعدها.",
+                       InlineKeyboardMarkup([[InlineKeyboardButton("✅ آه، اخلط", callback_data=f"evta_shay:{eid}"),
+                                              InlineKeyboardButton("❌ لأ", callback_data=f"evta_ev:{eid}")]]))
+            return True
+        done = sum(1 for q_ in ev["questions"] if _event_shuffle_answers(ev, q_))
+        skipped = len(ev["questions"]) - done
+        await _event_persist(context)
+        text, markup = _event_list_view(uid, eid, ev, 0, "a")
+        await send(f"🔀 اتخلطت اختيارات {done} سؤال." + (f" ({skipped} اتسابوا زي ما هم)" if skipped else "") + "\n\n" + text, markup)
         return True
 
     if cmd in ("evta_shuf", "evta_shufy"):   # 🔀 random order for every question (each keeps its own slides / case / image / timer)
@@ -17927,9 +18112,9 @@ async def _event_apply_text_edit(update: Update, context: ContextTypes.DEFAULT_T
         q["question"] = new
     elif kind == "o":
         opts = [strip_leading_letter_prefix(l.strip()) for l in text.splitlines() if l.strip()]
-        if not 2 <= len(opts) <= 10 or any(len(o) > 100 for o in opts):
+        if not 2 <= len(opts) <= 12 or any(len(o) > 100 for o in opts):
             AWAITING_EVENT_EDIT[uid] = ee
-            await reply("⚠️ لازم من 2 لـ 10 اختيارات، وكل واحد مايزيدش عن 100 حرف — ابعتهم تاني.")
+            await reply("⚠️ لازم من 2 لـ 12 اختيار، وكل واحد مايزيدش عن 100 حرف — ابعتهم تاني.")
             return
         q["options"] = opts
         if q["correct"] >= len(opts):
@@ -19004,9 +19189,9 @@ async def _dq_apply_text_edit(update: Update, context: ContextTypes.DEFAULT_TYPE
         sync_keys = ("question",)
     elif kind == "o":
         opts = [strip_leading_letter_prefix(l.strip()) for l in text.splitlines() if l.strip()]
-        if not 2 <= len(opts) <= 10 or any(len(o) > 100 for o in opts):
+        if not 2 <= len(opts) <= 12 or any(len(o) > 100 for o in opts):
             AWAITING_DAILY_EDIT[uid] = de
-            await reply("⚠️ لازم من 2 لـ 10 اختيارات، وكل واحد مايزيدش عن 100 حرف — ابعتهم تاني.")
+            await reply("⚠️ لازم من 2 لـ 12 اختيار، وكل واحد مايزيدش عن 100 حرف — ابعتهم تاني.")
             return
         q["options"] = opts
         sync_keys = ("options",)
@@ -30597,8 +30782,8 @@ def _qz_context_from_message(replied) -> str | None:
     (None if it holds nothing usable — the reply then becomes plain chat)."""
     poll = getattr(replied, "poll", None)
     if poll:
-        letters = "ABCDEFGHIJ"
-        opts = [f"{letters[i]}) {_qz_clean_option(o.text)}" for i, o in enumerate(poll.options[:10])]
+        letters = "ABCDEFGHIJKL"
+        opts = [f"{letters[i]}) {_qz_clean_option(o.text)}" for i, o in enumerate(poll.options[:12])]
         correct = getattr(poll, "correct_option_id", None)
         correct_line = (
             f"{letters[correct]}) {_qz_clean_option(poll.options[correct].text)}"
