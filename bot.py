@@ -15086,7 +15086,7 @@ async def _event_capture_poll(update: Update, context: ContextTypes.DEFAULT_TYPE
     new_q = {
         "id":          _event_new_qid(ev),
         "question":    poll.question,
-        "options":     [o.text for o in poll.options],
+        "options":     _event_strip_typed_letters([o.text for o in poll.options]),
         "correct":     poll.correct_option_ids[0],
         "explanation": poll.explanation,
         "description": _poll_description(poll),
@@ -16996,11 +16996,23 @@ def _event_written_markup(eid: str, ev: dict, w: dict) -> InlineKeyboardMarkup:
 _OPT_STAYS_PUT = re.compile(r"(all|none|any|both)\s+(of\s+)?(the\s+)?(above|these|previous)|كل ما سبق|جميع ما سبق|لا شي[ءئ] مما سبق", re.I)
 _OPT_NAMES_LETTERS = re.compile(r"^\s*(both|either|neither|only)?\s*\(?[a-l]\)?(\s*(,|and|&|or|nor|\+)\s*\(?[a-l]\)?)+\s*(only|are correct|are true)?\s*\.?\s*$", re.I)
 
+_OPT_TYPED_LETTER = re.compile(r"^\s*\(?([A-La-l])(?:\)\s*|[.\-]\s+)(?=\S)")
+
+def _event_strip_typed_letters(opts: list) -> list:
+    """Drops letters typed into the options ("A) ...", "b. ..."), only when together they are exactly
+    A, B, C... in any order, so names like "E. coli" are left alone. "All of the above" may have none."""
+    found = [_OPT_TYPED_LETTER.match(o) for o in opts]
+    letters = sorted(m.group(1).lower() for m in found if m)
+    if (len(letters) < 2 or any(not m and not _OPT_STAYS_PUT.search(o) for o, m in zip(opts, found))
+            or len(set(letters)) != len(letters) or letters[-1] >= string.ascii_lowercase[len(opts)]):
+        return list(opts)
+    return [o[m.end():] if m else o for o, m in zip(opts, found)]
+
 def _event_shuffle_answers(ev: dict, q: dict) -> bool:
     """Random order for one question's choices; the correct one (and answers already collected in the group)
     move with their text. "All / none of the above" stay where they are. False = left alone (an option like
     "A and B" names letters, or there's nothing to move)."""
-    opts = q.get("options") or []
+    opts = _event_strip_typed_letters(q.get("options") or [])
     if any(_OPT_NAMES_LETTERS.search(o) for o in opts):
         return False
     movable = [i for i, o in enumerate(opts) if not _OPT_STAYS_PUT.search(o)]
