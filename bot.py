@@ -212,6 +212,7 @@ def _mark_rss(label: str) -> None:
 from telegram import Update, ReactionTypeEmoji, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputFile, MessageEntity
 from telegram.error import Forbidden, BadRequest, TimedOut, NetworkError, RetryAfter
 from telegram.ext import (
+    BaseUpdateProcessor,
     ApplicationBuilder,
     ApplicationHandlerStop,
     MessageHandler,
@@ -30121,11 +30122,35 @@ async def delete_pin_service_message(update: Update, context: ContextTypes.DEFAU
 # doesn't necessarily exist yet / isn't necessarily the one
 # asyncio.get_event_loop() would return this early. See _post_init.
 _mark_rss("all data files loaded + code defined")
+class _OrderedIntake(BaseUpdateProcessor):
+    """Handles one person's private messages one at a time, in the order they arrived, so a quick
+    text can't overtake a photo that is still downloading. Buttons, poll answers, commands, groups
+    and the authoring sessions (which sort their own batches) are not queued."""
+    def __init__(self, max_concurrent_updates: int):
+        super().__init__(max_concurrent_updates)
+        self._locks: dict[int, asyncio.Lock] = {}
+
+    async def do_process_update(self, update, coroutine) -> None:
+        msg = getattr(update, "message", None)
+        uid = msg.chat.id if msg and msg.chat.type == "private" else None
+        if (uid is None or (msg.text or "").startswith("/") or uid in ADD_LECTURE_STATE
+                or uid in EVENT_AUTHORING or uid in DAILY_AUTHORING):
+            await coroutine
+            return
+        async with self._locks.setdefault(uid, asyncio.Lock()):
+            await coroutine
+
+    async def initialize(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
+
 app = (
     ApplicationBuilder()
     .token(BOT_TOKEN)
-    .rate_limiter(AIORateLimiter())
-    .concurrent_updates(256)
+    .rate_limiter(AIORateLimiter(max_retries=5))   # wait and resend on flood limits
+    .concurrent_updates(_OrderedIntake(1024))
     .post_init(_post_init)
     .post_stop(_post_stop)
     .post_shutdown(_post_shutdown)
