@@ -5997,6 +5997,13 @@ async def save_storage_index():
 # same password just appends another item — both get delivered on unlock.
 STORAGE_INDEX: dict = load_storage_index()
 
+# year -> {"n": template number, "file_id": the PDF posted in the storage group}
+TEMPLATES_FILE = "pdf_templates.json"
+TEMPLATES: dict = _load_json_safe(TEMPLATES_FILE, dict, dict, "PDF TEMPLATES")
+
+async def save_templates():
+    await _write_json_serialized(TEMPLATES_FILE, lambda: copy.deepcopy(TEMPLATES), ensure_ascii=False)
+
 # media_group_id -> {"ids": [...], "caption": str|None, "task": asyncio.Task}
 # Albums arrive as several separate updates; we debounce them so the whole
 # album gets filed as one item under one password.
@@ -6042,7 +6049,7 @@ async def backup_storage_to_channel(context: ContextTypes.DEFAULT_TYPE, force: b
         _backup_defer("storage", backup_storage_to_channel)
         return False
     _last_storage_backup_at = now
-    payload = {"users": list(USERS), "storage_index": STORAGE_INDEX}
+    payload = {"users": list(USERS), "storage_index": STORAGE_INDEX, "templates": TEMPLATES}
     # The analytics history (stats_history.json) travels in the same pinned
     # document — a zip of the files — so it needs no group of its own.
     # (The storage member keeps json.dumps's default separators, as before.)
@@ -6118,6 +6125,9 @@ async def restore_storage_from_channel(app) -> str:
         ):
             raise _RestoreInvalidArchitecture('expected {"users": [...], "storage_index": {...}}')
         USERS.update(payload.get("users", []))
+        if isinstance(payload.get("templates"), dict):
+            TEMPLATES.update(payload["templates"])
+            await save_templates()
         STORAGE_INDEX.update(payload.get("storage_index", {}))
         await save_users()
         await save_storage_index()
@@ -21280,6 +21290,205 @@ async def _freeze_legacy_lecture_links(app) -> None:
             await save_quiz_state(year)
             await backup_quiz_to_channel(ctx, year)
 
+# ═══════════════════════════════════════════════════════════════
+# 📄 GENERATE LECTURE PDF — hand a lecture's questions to the PDF bot.
+# Uses Telegram's bot-to-bot messages: the lecture goes to the PDF bot as a zip,
+# captioned with the student's id. Turn on "Bot-to-Bot Communication Mode" for
+# BOTH bots in @BotFather. Env: PDF_BOT_USERNAME (button stays hidden without it).
+# ═══════════════════════════════════════════════════════════════
+PDF_BOT_USERNAME = os.environ.get("PDF_BOT_USERNAME", "TheCardiKal_Bot").lstrip("@")
+PDF_BUTTON_TEXT  = "📄 Generate lecture PDF"
+
+def _pdf_collect(year: str, lecture_key: str):
+    """(items, missing_mids). Images are Telegram file_ids at this point."""
+    entry = QUIZ_INDEX[year][lecture_key]
+    by_mid = {v["message_id"]: v for v in QUIZ_POLL_STATUS[year].values() if v["lecture"] == lecture_key}
+    images = {p["mid"]: p for p in entry.get("poll_images") or []}
+    cases  = {c["mid"]: c for c in entry.get("poll_case_studies") or []}
+    items, missing, last_case = [], [], None
+    for mid in entry.get("ids", []):
+        st = by_mid.get(mid)
+        if st is not None and not st.get("closed"):
+            continue
+        if not st or not st.get("question") or not st.get("options") or st.get("correct_option_id") is None:
+            missing.append(mid)
+            continue
+        item = {"type": "mcq", "q": st["question"], "options": list(st["options"]), "correct": st["correct_option_id"]}
+        case = cases.get(mid)
+        key = _case_dedupe_key(case.get("group"), case.get("content")) if case else None
+        text = [case["content"]] if case and key != last_case else []
+        last_case = key
+        if st.get("description"):
+            text.append(st["description"])
+        if text:
+            item["case"] = "\n\n".join(text)
+        if mid in images:
+            item["image"] = images[mid]["file_id"]
+        items.append(item)
+    for w in entry.get("written") or []:
+        item = {"type": "written", "title": "" if w.get("untitled") else w.get("title", ""),
+                "content": w.get("content", "")}
+        img = w.get("image") or {}
+        if img.get("file_id"):
+            hidden = img.get("spoiler") and not w.get("untitled")
+            item["answer_image" if hidden else "image"] = img["file_id"]
+        items.append(item)
+    return items, missing
+
+def _pdf_button(year: str, lecture_key: str) -> InlineKeyboardButton:
+    uid, new = _lecture_uid(year, lecture_key)
+    if new:
+        _spawn_bg(save_quiz_index(year))
+    return _primary_button(PDF_BUTTON_TEXT, f"pdfgen:{year}:{uid}")
+
+async def _pdf_backfill(context, year: str, lecture_key: str, mids: list, chat_id: int) -> None:
+    """Old polls saved without their text: read them once through a throwaway forward."""
+    for mid in mids:
+        try:
+            probe = await context.bot.forward_message(chat_id, year_channel_id(year), mid,
+                                                      disable_notification=True)
+            poll = probe.poll
+            if poll and poll.correct_option_ids:
+                st = next((v for v in QUIZ_POLL_STATUS[year].values() if v["message_id"] == mid), None)
+                if st is None:
+                    st = QUIZ_POLL_STATUS[year][poll.id] = {"lecture": lecture_key, "message_id": mid, "closed": True}
+                st.update(question=poll.question, options=[o.text for o in poll.options],
+                          correct_option_id=poll.correct_option_ids[0], explanation=poll.explanation,
+                          description=_poll_description(poll))
+            await probe.delete()
+        except Exception as e:
+            print(f"PDF BACKFILL ERROR ({year} {mid}):", e)
+    await save_quiz_poll_status(year)
+
+async def _pdf_publish(context, year: str, lecture_key: str, user_id: int) -> None:
+    items, missing = _pdf_collect(year, lecture_key)
+    if missing:
+        await _pdf_backfill(context, year, lecture_key, missing, user_id)
+        items, missing = _pdf_collect(year, lecture_key)
+    if not items:
+        raise ValueError("no ready questions")
+    name = QUIZ_INDEX[year][lecture_key].get("name", lecture_key)
+    buf, files = BytesIO(), {}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        out = []
+        for item in items:
+            item = dict(item)
+            for field in ("image", "answer_image"):
+                fid = item.get(field)
+                if not fid:
+                    continue
+                if fid not in files:
+                    files[fid] = f"img{len(files)}.jpg"
+                    tg_file = await context.bot.get_file(fid)
+                    zf.writestr(files[fid], bytes(await tg_file.download_as_bytearray()))
+                item[field] = files[fid]
+            out.append(item)
+        template = await context.bot.get_file(TEMPLATES[year]["file_id"])
+        zf.writestr("template.pdf", bytes(await template.download_as_bytearray()))
+        zf.writestr("lecture.json", json.dumps({"name": name, "items": out}, ensure_ascii=False))
+    await context.bot.send_document(f"@{PDF_BOT_USERNAME}", document=buf.getvalue(), filename="lecture.zip",
+                                    caption=f"lecture:{user_id}")
+
+PDF_PREP_LINES = (
+    "كويزي بيجهز أقلامه...",
+    "كويزي بيشغبط...",
+    "بصحي كويزي...",
+    "هو كويزي بيعرف يكتب أزاي أصلا؟",
+    "أيوا الناس اللي بتحب الورقه والقلم ;-)",
+)
+
+async def _pdf_progress(context, chat_id: int) -> None:
+    """A random Quizzy line with a bar that fills to 100% over 4 seconds."""
+    line = random.choice(PDF_PREP_LINES)
+    text = lambda n: f"{line}\n{'▰' * n}{'▱' * (8 - n)} {n * 100 // 8}%"
+    try:
+        msg = await context.bot.send_message(chat_id, text(0))
+        for n in (2, 4, 6, 8):
+            await asyncio.sleep(1)
+            await msg.edit_text(text(n))
+    except Exception as e:
+        print("PDF PROGRESS ERROR:", e)
+
+# ── /template — university admins (and the creator) set each year's PDF cover + frame ──
+TEMPLATE_PENDING: dict = {}   # admin id -> None (waiting for the PDF) or its file_id (waiting for the year)
+TEMPLATE_MAX_BYTES = 10 * 1024 * 1024   # it travels inside the lecture zip, which the PDF bot caps at 20 MB
+
+def _template_years(uid: int) -> list:
+    unis = admin_universities(uid)   # None = creator (all), [] = not a university admin
+    return [y for u in (UNIVERSITY_ORDER if unis is None else unis) for y in university_years(u)]
+
+def _template_year_name(year: str) -> str:
+    uni = year_university(year)
+    return f"{UNIVERSITIES[uni]} Year {university_years(uni).index(year) + 1}"
+
+async def template_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if update.effective_chat.type != "private" or not _template_years(uid):
+        return
+    TEMPLATE_PENDING[uid] = None
+    await update.message.reply_text("ابعت الـ template كـ PDF (صفحة 1 الكڤر، صفحة 2 الفريم).")
+
+class _TemplateFilter(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return (message.chat.type == "private" and message.from_user is not None
+                and message.from_user.id in TEMPLATE_PENDING)
+
+async def template_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid, doc = update.effective_user.id, update.message.document
+    if (doc.file_size or 0) > TEMPLATE_MAX_BYTES:
+        await update.message.reply_text("⚠️ الملف أكبر من 10MB، صغّره وابعته تاني.")
+    else:
+        TEMPLATE_PENDING[uid] = doc.file_id
+        rows = [[InlineKeyboardButton(_template_year_name(y) + (" ✅" if y in TEMPLATES else ""),
+                                      callback_data=f"tpl:{y}")] for y in _template_years(uid)]
+        await update.message.reply_text("التمبلت ده لأنهي سنة؟", reply_markup=InlineKeyboardMarkup(rows))
+    raise ApplicationHandlerStop
+
+async def template_year_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid, year = query.from_user.id, query.data.split(":", 1)[1]
+    file_id = TEMPLATE_PENDING.get(uid)
+    if not file_id or year not in _template_years(uid):
+        await query.edit_message_text("⚠️ ابعت /template تاني.")
+        raise ApplicationHandlerStop
+    number = max((t["n"] for t in TEMPLATES.values()), default=0) + 1
+    caption = f"Template {number} - {_template_year_name(year)}"
+    try:
+        sent = await context.bot.send_document(STORAGE_GROUP_ID, document=file_id, caption=caption)
+    except Exception as e:
+        print("TEMPLATE SAVE ERROR:", e)
+        await query.edit_message_text("⚠️ معرفتش أحفظه في الـ storage، جرّب تاني.")
+        raise ApplicationHandlerStop
+    TEMPLATE_PENDING.pop(uid, None)
+    TEMPLATES[year] = {"n": number, "file_id": sent.document.file_id}
+    await save_templates()
+    await backup_storage_to_channel(context, force=True)
+    await query.edit_message_text(f"✅ {caption}")
+    raise ApplicationHandlerStop
+
+async def _pdf_callback(context, query) -> None:
+    _, year, uid = query.data.split(":")
+    lecture_key = next((k for k, e in QUIZ_INDEX.get(year, {}).items() if e.get("uid") == uid), None)
+    chat_id = query.message.chat_id if query.message else query.from_user.id
+    if not PDF_BOT_USERNAME or year not in TEMPLATES or lecture_key is None:
+        await context.bot.send_message(chat_id, "⚠️ المحاضرة دي مش متاحة دلوقتي.")
+        return
+    try:
+        bar = asyncio.create_task(_pdf_progress(context, chat_id))
+        try:
+            await _pdf_publish(context, year, lecture_key, query.from_user.id)
+        finally:
+            await bar
+    except Exception as e:
+        print("PDF HANDOFF ERROR:", e)
+        await context.bot.send_message(chat_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+        return
+    old = query.message.reply_markup.inline_keyboard if query.message and query.message.reply_markup else []
+    rows = [[InlineKeyboardButton("📄 Open the PDF bot", url=f"https://t.me/{PDF_BOT_USERNAME}",
+                                  api_kwargs={"style": "primary"}) if b.callback_data == query.data else b for b in row] for row in old]
+    await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+
 def _lecture_preview_view(
     year: str, mod_idx: int, subj_idx: int, lec_idx: int, user_id: int, page: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -21343,7 +21552,7 @@ def _lecture_preview_view(
                                                   callback_data=f"retake_wrong:{year}:{mod_idx}:{subj_idx}:{lec_idx}")]]
     buttons = ([nav] if nav else []) + [
         [InlineKeyboardButton("▶️ ابدأ المحاضرة", callback_data=f"lecturego:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
-    ] + _retake_rows + [
+    ] + ([[_pdf_button(year, lecture_key)]] if PDF_BOT_USERNAME and year in TEMPLATES else []) + _retake_rows + [
         [InlineKeyboardButton("❌ إلغاء", callback_data=f"subject:{year}:{mod_idx}:{subj_idx}")],
         [InlineKeyboardButton("🔗 لينك سريع للمحاضرة", callback_data=f"lecturelink:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
     ]
@@ -21371,6 +21580,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 🎯 Custom Quiz (was 🔥COMING SOON🔥 — old menus still send "coming_soon") and its picker screens.
     if query.data in ("custom_quiz", "coming_soon"):
         await custom_quiz_start(context, user_id, query.message)
+        return
+    if query.data.startswith("pdfgen:"):
+        await _pdf_callback(context, query)
         return
     if query.data.startswith("pk_"):
         await _picker_callback(update, context, query)
@@ -30594,6 +30806,9 @@ app.add_handler(CallbackQueryHandler(import_backup_cb, pattern=r"^" + IMPORT_CB 
 app.add_handler(CallbackQueryHandler(backup_alert_cb, pattern=r"^" + BKALERT_CB + ":"), group=-1)
 app.add_handler(CommandHandler("reset_analytics",   reset_analytics_cmd))
 app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
+app.add_handler(CommandHandler("template",       template_cmd))
+app.add_handler(MessageHandler(_TemplateFilter() & filters.Document.PDF, template_doc), group=-1)
+app.add_handler(CallbackQueryHandler(template_year_cb, pattern=r"^tpl:"), group=-1)
 # Quiz channel
 app.add_handler(CommandHandler("quiz",            quiz_lectures_cmd))
 app.add_handler(CommandHandler("daily_module",     daily_module_cmd))
