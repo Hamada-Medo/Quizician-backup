@@ -21330,8 +21330,7 @@ def _pdf_collect(year: str, lecture_key: str):
                 "content": w.get("content", "")}
         img = w.get("image") or {}
         if img.get("file_id"):
-            hidden = img.get("spoiler") and not w.get("untitled")
-            item["answer_image" if hidden else "image"] = img["file_id"]
+            item["image"] = img["file_id"]   # spoilered ones too: the blank PDF would drop an answer_image
         items.append(item)
     return items, missing
 
@@ -21360,7 +21359,7 @@ async def _pdf_backfill(context, year: str, lecture_key: str, mids: list, chat_i
             print(f"PDF BACKFILL ERROR ({year} {mid}):", e)
     await save_quiz_poll_status(year)
 
-async def _pdf_publish(context, year: str, lecture_key: str, user_id: int) -> None:
+async def _pdf_publish(context, year: str, lecture_key: str, user_id: int, flip: bool, files_in: dict) -> None:
     items, missing = _pdf_collect(year, lecture_key)
     if missing:
         await _pdf_backfill(context, year, lecture_key, missing, user_id)
@@ -21383,9 +21382,10 @@ async def _pdf_publish(context, year: str, lecture_key: str, user_id: int) -> No
                     zf.writestr(files[fid], bytes(await tg_file.download_as_bytearray()))
                 item[field] = files[fid]
             out.append(item)
-        template = await context.bot.get_file(TEMPLATES[year]["file_id"])
-        zf.writestr("template.pdf", bytes(await template.download_as_bytearray()))
-        zf.writestr("lecture.json", json.dumps({"name": name, "items": out}, ensure_ascii=False))
+        for member, fid in files_in.items():   # template.pdf, or cover.jpg + frame.jpg
+            tg_file = await context.bot.get_file(fid)
+            zf.writestr(member, bytes(await tg_file.download_as_bytearray()))
+        zf.writestr("lecture.json", json.dumps({"name": name, "items": out, "flip": flip}, ensure_ascii=False))
     await context.bot.send_document(f"@{PDF_BOT_USERNAME}", document=buf.getvalue(), filename="lecture.zip",
                                     caption=f"lecture:{user_id}")
 
@@ -21467,27 +21467,119 @@ async def template_year_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(f"✅ {caption}")
     raise ApplicationHandlerStop
 
+PDF_FLOW: dict = {}   # student id -> the PDF being set up
+PDF_FILES_TTL = 600   # seconds we wait for a student's own cover/frame before ignoring their uploads again
+PDF_BUILD_TIMEOUT = 180
+PDF_CAPTIONS = (
+    "افتح على مسؤوليتك الشخصية",
+    "لو لقيت غلطة اعمل نفسك مش واخد بالك",
+    "موسوعة في هيئة PDF",
+    "نفس عميق",
+    "منك لله يا اللي في بالي",
+    "محتوى حصري ومؤلم",
+    "اضغط هنا لتدمير ما تبقى من خلايا مخك",
+    "المادة دي محتاجة معجزة مش PDF",
+    "I put the 'pro' in procrastination.",
+    "Never put off till tomorrow what you can do the day after tomorrow.",
+)
+
 async def _pdf_callback(context, query) -> None:
+    """📄 Generate lecture PDF: progress bar, then the cover/frame question."""
     _, year, uid = query.data.split(":")
     lecture_key = next((k for k, e in QUIZ_INDEX.get(year, {}).items() if e.get("uid") == uid), None)
-    chat_id = query.message.chat_id if query.message else query.from_user.id
+    user_id = query.from_user.id
     if not PDF_BOT_USERNAME or year not in TEMPLATES or lecture_key is None:
-        await context.bot.send_message(chat_id, "⚠️ المحاضرة دي مش متاحة دلوقتي.")
+        await context.bot.send_message(user_id, "⚠️ المحاضرة دي مش متاحة دلوقتي.")
         return
-    try:
-        bar = asyncio.create_task(_pdf_progress(context, chat_id))
+    if PDF_FLOW.get(user_id, {}).get("step") == "building":
+        return
+    await _pdf_progress(context, user_id)
+    PDF_FLOW[user_id] = {"year": year, "key": lecture_key, "step": "choose", "files": {}}
+    await context.bot.send_message(user_id, "حابب تغير الCover والFrame؟", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("أستخدم الأساسي", callback_data="qpdf:default")],
+        [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qpdf:own")],
+    ]))
+
+async def _pdf_ask_box(context, user_id: int) -> None:
+    PDF_FLOW[user_id]["step"] = "box"
+    await context.bot.send_message(user_id, "صندوق الإجابات: مقلوب ولا عادي؟", reply_markup=InlineKeyboardMarkup([[
+        InlineKeyboardButton("مقلوب", callback_data="qpdf:flip"),
+        InlineKeyboardButton("عادي", callback_data="qpdf:normal"),
+    ]]))
+
+async def _pdf_choice(context, query) -> None:
+    user_id, action = query.from_user.id, query.data.split(":")[1]
+    st = PDF_FLOW.get(user_id)
+    if st and st["step"] == "choose" and action in ("default", "own"):
+        await query.edit_message_reply_markup(reply_markup=None)
+        template = TEMPLATES.get(st["year"], {}).get("file_id")
+        if action == "default":
+            st["files"] = {"template.pdf": template} if template else {}
+            await _pdf_ask_box(context, user_id)
+        else:
+            st["step"], st["since"] = "files", time.time()
+            await context.bot.send_message(user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم")
+            if template:
+                await context.bot.send_document(user_id, document=template)
+    elif st and st["step"] == "box" and action in ("flip", "normal"):
+        st["step"] = "building"
+        await query.edit_message_reply_markup(reply_markup=None)
         try:
-            await _pdf_publish(context, year, lecture_key, query.from_user.id)
-        finally:
-            await bar
+            msg = await context.bot.send_message(user_id, "حالا يا جميل")
+            for n in (1, 2, 3):
+                await asyncio.sleep(0.8)
+                await msg.edit_text("حالا يا جميل" + " ." * n)
+            await _pdf_publish(context, st["year"], st["key"], user_id, action == "flip", st["files"])
+        except Exception as e:
+            print("PDF HANDOFF ERROR:", e)
+            PDF_FLOW.pop(user_id, None)
+            await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+            return
+        _spawn_bg(_pdf_watchdog(context, user_id, st))
+
+async def _pdf_watchdog(context, user_id: int, st: dict) -> None:
+    await asyncio.sleep(PDF_BUILD_TIMEOUT)
+    if PDF_FLOW.get(user_id) is st:
+        PDF_FLOW.pop(user_id, None)
+        await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+
+class _PdfFilesFilter(filters.MessageFilter):
+    """A student's own cover/frame, only while we're waiting for it."""
+    def filter(self, message) -> bool:
+        st = PDF_FLOW.get(message.from_user.id if message.from_user else 0)
+        return (message.chat.type == "private" and st is not None and st["step"] == "files"
+                and time.time() - st["since"] < PDF_FILES_TTL)
+
+async def pdf_own_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message, user_id = update.message, update.effective_user.id
+    st, doc = PDF_FLOW[user_id], message.document
+    media = message.photo[-1] if message.photo else doc
+    if (media.file_size or 0) > TEMPLATE_MAX_BYTES:
+        await message.reply_text("⚠️ الملف أكبر من 10MB، صغّره وابعته تاني.")
+    elif doc and doc.mime_type == "application/pdf":
+        st["files"] = {"template.pdf": doc.file_id}
+        await _pdf_ask_box(context, user_id)
+    else:   # first photo = cover, second = frame
+        st["files"]["frame.jpg" if "cover.jpg" in st["files"] else "cover.jpg"] = media.file_id
+        if "frame.jpg" in st["files"]:
+            await _pdf_ask_box(context, user_id)
+    raise ApplicationHandlerStop
+
+async def pdf_from_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The PDF bot's answer: the finished file ("pdf:<id>") or "fail:<id>"."""
+    message = update.message
+    try:
+        kind, user_id = (message.caption or message.text or "").split(":")
+        user_id = int(user_id)
+        if PDF_FLOW.pop(user_id, None) is not None or kind == "pdf":
+            if kind == "pdf" and message.document:
+                await context.bot.send_document(user_id, document=message.document.file_id,
+                                                caption=random.choice(PDF_CAPTIONS))
+            else:
+                await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
     except Exception as e:
-        print("PDF HANDOFF ERROR:", e)
-        await context.bot.send_message(chat_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
-        return
-    old = query.message.reply_markup.inline_keyboard if query.message and query.message.reply_markup else []
-    rows = [[InlineKeyboardButton("📄 Open the PDF bot", url=f"https://t.me/{PDF_BOT_USERNAME}",
-                                  api_kwargs={"style": "primary"}) if b.callback_data == query.data else b for b in row] for row in old]
-    await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+        print("PDF RETURN ERROR:", e)
+    raise ApplicationHandlerStop   # a bot's message must never reach the student handlers or gates
 
 def _lecture_preview_view(
     year: str, mod_idx: int, subj_idx: int, lec_idx: int, user_id: int, page: int = 0,
@@ -21580,6 +21672,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 🎯 Custom Quiz (was 🔥COMING SOON🔥 — old menus still send "coming_soon") and its picker screens.
     if query.data in ("custom_quiz", "coming_soon"):
         await custom_quiz_start(context, user_id, query.message)
+        return
+    if query.data.startswith("qpdf:"):
+        await _pdf_choice(context, query)
         return
     if query.data.startswith("pdfgen:"):
         await _pdf_callback(context, query)
@@ -30809,6 +30904,9 @@ app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 app.add_handler(CommandHandler("template",       template_cmd))
 app.add_handler(MessageHandler(_TemplateFilter() & filters.Document.PDF, template_doc), group=-1)
 app.add_handler(CallbackQueryHandler(template_year_cb, pattern=r"^tpl:"), group=-1)
+app.add_handler(MessageHandler(_PdfFilesFilter() & (filters.PHOTO | filters.Document.PDF | filters.Document.IMAGE), pdf_own_files), group=-1)
+if PDF_BOT_USERNAME:   # group -20: ahead of the ban/onboarding/nickname gates, which would reject a bot
+    app.add_handler(MessageHandler(filters.User(username=PDF_BOT_USERNAME) & filters.ChatType.PRIVATE, pdf_from_bot), group=-20)
 # Quiz channel
 app.add_handler(CommandHandler("quiz",            quiz_lectures_cmd))
 app.add_handler(CommandHandler("daily_module",     daily_module_cmd))
