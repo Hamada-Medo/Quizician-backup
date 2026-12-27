@@ -2523,6 +2523,7 @@ YEAR_CLASS_NUMBER = {
 def _blank_settings_entry() -> dict:
     return {
         "nickname":  None,
+        "new_buttons": False,   # home menu: False = the classic menu, True = the rich one
         "reactions": True,
         "auto_next": True,
         "randomize": True,
@@ -10024,7 +10025,6 @@ def start_menu_keyboard(user_id: int | None = None):
     _pause_rows = _paused_lecture_menu_rows(user_id)   # blue "Resume (<lecture>)", above everything
     return InlineKeyboardMarkup(_pause_rows + _event_rows + [
         [
-            InlineKeyboardButton("🦦 How To Use", callback_data="menu_how"),
             InlineKeyboardButton("Quizzes ⁉️",    callback_data="menu_quizzes"),
         ],
         [
@@ -10081,6 +10081,8 @@ def settings_menu_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
     if page == 2:   # General
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("✏️ Edit Nickname", callback_data="edit_nickname")],
+            [InlineKeyboardButton(f"زراير البوت: {'New' if _get_settings_entry(user_id).get('new_buttons') else 'Old'} buttons",
+                                  callback_data="toggle_new_buttons")],
             [InlineKeyboardButton("📚 Change Year", callback_data="settings_year")],
             [InlineKeyboardButton("🎓 Set University", callback_data="settings_uni")],
             back_row, home_row,
@@ -13241,6 +13243,21 @@ async def handle_quiz_channel_message(update: Update, context: ContextTypes.DEFA
         parse_mode=ParseMode.HTML,
     )
 
+async def _rich_quizzes(context, user_id, chat_id: int, years: list, message_id: int | None = None) -> bool:
+    """True if the rich version was shown (user is on "New buttons")."""
+    if not user_id or not _get_settings_entry(user_id).get("new_buttons"):
+        return False
+    view = _locked_year_modules_view(user_id, years)
+    markup = view[1] if view else InlineKeyboardMarkup(
+        [[InlineKeyboardButton(year_label(y), callback_data=f"yr:{y}")] for y in years]
+        + [[InlineKeyboardButton("Search Content 🔎", callback_data="search_pick_year")],
+           [InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")]])
+    title = _plain(view[0]) if view else "📚 اختار السنة:"
+    if view:   # its search button carries the year in callback_data
+        SETTINGS_NOTES.setdefault(f"search_year:{get_year_class(user_id)}", SETTINGS_NOTES["search_pick_year"])
+    blocks = [{"type": "heading", "size": 3, "text": title}] + _rich_rows(markup, 2)
+    return await _send_rich(context, chat_id, blocks, message_id)
+
 def _locked_year_modules_view(user_id: int | None, years: list) -> tuple[str, InlineKeyboardMarkup] | None:
     """If this user has a year/class set whose channel is still configured
     and has at least one ready module, returns the (text, keyboard) for
@@ -13293,6 +13310,8 @@ async def quiz_lectures_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📭 مفيش سنين متاحة دلوقتي.")
         return
 
+    if await _rich_quizzes(context, user_id, update.effective_chat.id, years):
+        return
     view = _locked_year_modules_view(user_id, years)
     if view:
         text, markup = view
@@ -21339,7 +21358,8 @@ def _pdf_collect(year: str, lecture_key: str):
                 "content": w.get("content", "")}
         img = w.get("image") or {}
         if img.get("file_id"):
-            item["image"] = img["file_id"]   # spoilered ones too: the blank PDF would drop an answer_image
+            hidden = img.get("spoiler") and not w.get("untitled")
+            item["answer_image" if hidden else "image"] = img["file_id"]
         items.append(item)
     return items, missing
 
@@ -21406,17 +21426,17 @@ PDF_PREP_LINES = (
     "أيوا الناس اللي بتحب الورقه والقلم ;-)",
 )
 
-async def _pdf_progress(context, chat_id: int) -> None:
-    """A random Quizzy line with a bar that fills to 100% over 4 seconds."""
+async def _pdf_progress(context, chat_id: int, user_id: int, message_id: int) -> None:
+    """A random Quizzy line with a bar that fills to 100% over 4 seconds, in the tapped message."""
     line = random.choice(PDF_PREP_LINES)
-    text = lambda n: f"{line}\n{'▰' * n}{'▱' * (8 - n)} {n * 100 // 8}%"
-    try:
-        msg = await context.bot.send_message(chat_id, text(0))
-        for n in (2, 4, 6, 8):
+    for n in (0, 2, 4, 6, 8):
+        try:
+            await _screen(context, chat_id, user_id, f"{line}\n{'▰' * n}{'▱' * (8 - n)} {n * 100 // 8}%",
+                          message_id=message_id)
+        except Exception as e:
+            print("PDF PROGRESS ERROR:", e)
+        if n < 8:
             await asyncio.sleep(1)
-            await msg.edit_text(text(n))
-    except Exception as e:
-        print("PDF PROGRESS ERROR:", e)
 
 # ── /template — university admins (and the creator) set each year's PDF cover + frame ──
 TEMPLATE_PENDING: dict = {}   # admin id -> None (waiting for the PDF) or its file_id (waiting for the year)
@@ -21492,65 +21512,85 @@ PDF_CAPTIONS = (
     "Never put off till tomorrow what you can do the day after tomorrow.",
 )
 
+def _pdf_back(st: dict) -> list:
+    return [InlineKeyboardButton("⬅️ رجوع للمحاضرة", callback_data=st["back"])]
+
+async def _pdf_show(context, user_id: int, text: str, markup=None, new: bool = False) -> None:
+    """Moves the student's PDF message to the next step (new=True: below files they just sent)."""
+    st = PDF_FLOW[user_id]
+    st["msg"] = await _screen(context, st["chat"], user_id, text, markup, None if new else st["msg"])
+
+async def _pdf_fail(context, user_id: int) -> None:
+    st = PDF_FLOW.pop(user_id, None)
+    markup = InlineKeyboardMarkup([_pdf_back(st)]) if st else None
+    await _screen(context, st["chat"] if st else user_id, user_id,
+                  "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.", markup, st["msg"] if st else None)
+
 async def _pdf_callback(context, query) -> None:
-    """📄 Generate lecture PDF: progress bar, then the cover/frame question."""
+    """📄 Generate lecture PDF: progress bar, then the cover/frame question, all in the same message."""
     _, year, uid = query.data.split(":")
     lecture_key = next((k for k, e in QUIZ_INDEX.get(year, {}).items() if e.get("uid") == uid), None)
     user_id = query.from_user.id
-    if not PDF_BOT_USERNAME or year not in TEMPLATES or lecture_key is None:
+    if not PDF_BOT_USERNAME or year not in TEMPLATES or lecture_key is None or not query.message:
         await context.bot.send_message(user_id, "⚠️ المحاضرة دي مش متاحة دلوقتي.")
         return
     if PDF_FLOW.get(user_id, {}).get("step") == "building":
+        await _send_toast_message(context, user_id, "في PDF بيتجهز دلوقتي، استنى ثواني.")
         return
-    await _pdf_progress(context, user_id)
-    PDF_FLOW[user_id] = {"year": year, "key": lecture_key, "step": "choose", "files": {}}
-    await context.bot.send_message(user_id, "حابب تغير الCover والFrame؟", reply_markup=InlineKeyboardMarkup([
+    chat_id, message_id = query.message.chat_id, query.message.message_id
+    loc = _locate_lecture_by_uid(year, uid)
+    await _pdf_progress(context, chat_id, user_id, message_id)
+    PDF_FLOW[user_id] = {"year": year, "key": lecture_key, "step": "choose", "files": {},
+                         "chat": chat_id, "msg": message_id,
+                         "back": f"lecture:{year}:{loc[0]}:{loc[1]}:{loc[2]}" if loc else "back_home"}
+    await _pdf_show(context, user_id, "حابب تغير الCover والFrame؟", InlineKeyboardMarkup([
         [InlineKeyboardButton("أستخدم الأساسي", callback_data="qpdf:default")],
         [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qpdf:own")],
+        _pdf_back(PDF_FLOW[user_id]),
     ]))
 
-async def _pdf_ask_box(context, user_id: int) -> None:
+async def _pdf_ask_box(context, user_id: int, new: bool = False) -> None:
     PDF_FLOW[user_id]["step"] = "box"
-    await context.bot.send_message(user_id, "صندوق الإجابات: مقلوب ولا عادي؟", reply_markup=InlineKeyboardMarkup([[
-        InlineKeyboardButton("مقلوب", callback_data="qpdf:flip"),
-        InlineKeyboardButton("عادي", callback_data="qpdf:normal"),
-    ]]))
+    await _pdf_show(context, user_id, "صندوق الإجابات: مقلوب ولا عادي؟", InlineKeyboardMarkup([
+        [InlineKeyboardButton("مقلوب", callback_data="qpdf:flip"),
+         InlineKeyboardButton("عادي", callback_data="qpdf:normal")],
+        _pdf_back(PDF_FLOW[user_id]),
+    ]), new=new)
 
 async def _pdf_choice(context, query) -> None:
     user_id, action = query.from_user.id, query.data.split(":")[1]
     st = PDF_FLOW.get(user_id)
-    if st and st["step"] == "choose" and action in ("default", "own"):
-        await query.edit_message_reply_markup(reply_markup=None)
+    if not st or not query.message or query.message.message_id != st["msg"]:
+        return
+    if st["step"] == "choose" and action in ("default", "own"):
         template = TEMPLATES.get(st["year"], {}).get("file_id")
         if action == "default":
             st["files"] = {"template.pdf": template} if template else {}
             await _pdf_ask_box(context, user_id)
         else:
             st["step"], st["since"] = "files", time.time()
-            await context.bot.send_message(user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم")
+            await _pdf_show(context, user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم",
+                            InlineKeyboardMarkup([_pdf_back(st)]))
             if template:
                 await context.bot.send_document(user_id, document=template)
-    elif st and st["step"] == "box" and action in ("flip", "normal"):
+    elif st["step"] == "box" and action in ("flip", "normal"):
         st["step"] = "building"
-        await query.edit_message_reply_markup(reply_markup=None)
         try:
-            msg = await context.bot.send_message(user_id, "حالا يا جميل")
-            for n in (1, 2, 3):
-                await asyncio.sleep(0.8)
-                await msg.edit_text("حالا يا جميل" + " ." * n)
+            for n in (0, 1, 2, 3):
+                await _pdf_show(context, user_id, "حالا يا جميل" + " ." * n)
+                if n < 3:
+                    await asyncio.sleep(0.8)
             await _pdf_publish(context, st["year"], st["key"], user_id, action == "flip", st["files"])
         except Exception as e:
             print("PDF HANDOFF ERROR:", e)
-            PDF_FLOW.pop(user_id, None)
-            await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+            await _pdf_fail(context, user_id)
             return
         _spawn_bg(_pdf_watchdog(context, user_id, st))
 
 async def _pdf_watchdog(context, user_id: int, st: dict) -> None:
     await asyncio.sleep(PDF_BUILD_TIMEOUT)
     if PDF_FLOW.get(user_id) is st:
-        PDF_FLOW.pop(user_id, None)
-        await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+        await _pdf_fail(context, user_id)
 
 class _PdfFilesFilter(filters.MessageFilter):
     """A student's own cover/frame, only while we're waiting for it."""
@@ -21567,11 +21607,11 @@ async def pdf_own_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("⚠️ الملف أكبر من 10MB، صغّره وابعته تاني.")
     elif doc and doc.mime_type == "application/pdf":
         st["files"] = {"template.pdf": doc.file_id}
-        await _pdf_ask_box(context, user_id)
+        await _pdf_ask_box(context, user_id, new=True)
     else:   # first photo = cover, second = frame
         st["files"]["frame.jpg" if "cover.jpg" in st["files"] else "cover.jpg"] = media.file_id
         if "frame.jpg" in st["files"]:
-            await _pdf_ask_box(context, user_id)
+            await _pdf_ask_box(context, user_id, new=True)
     raise ApplicationHandlerStop
 
 async def pdf_from_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -21580,12 +21620,14 @@ async def pdf_from_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         kind, user_id = (message.caption or message.text or "").split(":")
         user_id = int(user_id)
-        if PDF_FLOW.pop(user_id, None) is not None or kind == "pdf":
-            if kind == "pdf" and message.document:
-                await context.bot.send_document(user_id, document=message.document.file_id,
-                                                caption=random.choice(PDF_CAPTIONS))
-            else:
-                await context.bot.send_message(user_id, "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.")
+        if kind == "pdf" and message.document:
+            st = PDF_FLOW.pop(user_id, None)
+            await context.bot.send_document(user_id, document=message.document.file_id,
+                                            caption=random.choice(PDF_CAPTIONS))
+            if st:   # the "حالا يا جميل" message has done its job
+                await context.bot.delete_message(st["chat"], st["msg"])
+        elif user_id in PDF_FLOW:
+            await _pdf_fail(context, user_id)
     except Exception as e:
         print("PDF RETURN ERROR:", e)
     raise ApplicationHandlerStop   # a bot's message must never reach the student handlers or gates
@@ -22522,11 +22564,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "search_pick_year":
         years = configured_years()
         if not years:
-            await query.edit_message_text("📭 مفيش سنين متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "📭 مفيش سنين متاحة دلوقتي.")
             return
         buttons = [[InlineKeyboardButton(year_label(y), callback_data=f"search_year:{y}")] for y in years]
         buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="quiz_years")])
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             "🔎 <b>Search Content</b> — اختار السنة:", parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
@@ -22535,16 +22577,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data.startswith("search_year:"):
         year = query.data.split(":", 1)[1]
         if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ السنة دي مش متاحة دلوقتي.")
             return
         modules = ready_modules(year)
         if not modules:
-            await query.edit_message_text(f"📭 مفيش موديولات متظبطة لـ {year_label(year)} لسه.")
+            await _edit_screen(context, query, user_id, f"📭 مفيش موديولات متظبطة لـ {year_label(year)} لسه.")
             return
         buttons = [[InlineKeyboardButton("🔎 All Modules", callback_data=f"search_mod:{year}:{SEARCH_MOD_ALL}")]]
         buttons += [[InlineKeyboardButton(module_label(m), callback_data=f"search_mod:{year}:{m}")] for m in modules]
         buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="quiz_years")])
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             f"🔎 <b>Search Content</b> — {year_label(year)}: اختار الموديول (أو كله):",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
@@ -22566,7 +22608,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         num = int(num_str)
         if prefix == "srchpage":
             text, markup = _search_list_view(state, num)
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            await _edit_screen(context, query, user_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
         if not 0 <= num < len(state["matches"]):
             return
@@ -22589,14 +22631,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data.startswith("search_mod:"):
         _, year, mod_token = query.data.split(":", 2)
         if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ السنة دي مش متاحة دلوقتي.")
             return
         module = None if mod_token == SEARCH_MOD_ALL else mod_token
         if module and module not in ready_modules(year):
-            await query.edit_message_text("⚠️ الموديول ده مش موجود دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ الموديول ده مش موجود دلوقتي.")
             return
         AWAITING_SEARCH_QUERY[user_id] = {"year": year, "module": module}
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             f"🔎 <b>Search Content</b>\n📚 {_search_scope_label(year, module)}\n\n"
             "Type a word or a part of a question and Quizzy will search for it!",
             parse_mode=ParseMode.HTML,
@@ -22608,17 +22650,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "quiz_years":
         years = configured_years()
         if not years:
-            await query.edit_message_text("📭 مفيش سنين متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "📭 مفيش سنين متاحة دلوقتي.")
+            return
+        if await _rich_quizzes(context, user_id, query.message.chat_id, years, query.message.message_id):
             return
         view = _locked_year_modules_view(user_id, years)
         if view:
             text, markup = view
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            await _edit_screen(context, query, user_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
         buttons = [[InlineKeyboardButton(year_label(y), callback_data=f"yr:{y}")] for y in years]
         buttons.append([InlineKeyboardButton("Search Content 🔎", callback_data="search_pick_year")])
         buttons.append([InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")])
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             "📚 <b>اختار السنة:</b>", parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
@@ -22628,15 +22672,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data.startswith("yr:") and query.data.count(":") == 1:
         year = query.data.split(":")[1]
         if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ السنة دي مش متاحة دلوقتي.")
             return
         modules = ready_modules(year)
         if not modules:
-            await query.edit_message_text(f"📭 مفيش موديولات متظبطة لـ {year_label(year)} لسه.")
+            await _edit_screen(context, query, user_id, f"📭 مفيش موديولات متظبطة لـ {year_label(year)} لسه.")
             return
         buttons = [[InlineKeyboardButton(module_label(m), callback_data=f"module:{year}:{i}")] for i, m in enumerate(modules)]
         buttons.append([InlineKeyboardButton("🔙 رجوع للسنين", callback_data="quiz_years")])
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             f"📚 <b>{year_label(year)}</b> — اختار الموديول:" + year_credit_line(year),
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
@@ -22648,11 +22692,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, year, mod_idx_str = query.data.split(":")
         mod_idx = int(mod_idx_str)
         if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ السنة دي مش متاحة دلوقتي.")
             return
         modules = ready_modules(year)
         if mod_idx >= len(modules):
-            await query.edit_message_text("⚠️ الموديول ده مش موجود دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ الموديول ده مش موجود دلوقتي.")
             return
         module = modules[mod_idx]
         subjects = ready_subjects(year, module)
@@ -22661,7 +22705,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for i, s in enumerate(subjects)
         ]
         buttons.append([InlineKeyboardButton("🔙 رجوع للموديولات", callback_data=f"yr:{year}")])
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             f"🎓 <b>{year_label(year)} — {module}</b> — {subject_pick_prompt(year, module)}:", parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
@@ -22672,16 +22716,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, year, mod_idx_str, subj_idx_str = query.data.split(":")
         mod_idx, subj_idx = int(mod_idx_str), int(subj_idx_str)
         if year not in YEARS or not year_channel_id(year):
-            await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ السنة دي مش متاحة دلوقتي.")
             return
         modules = ready_modules(year)
         if mod_idx >= len(modules):
-            await query.edit_message_text("⚠️ الموديول ده مش موجود دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ الموديول ده مش موجود دلوقتي.")
             return
         module = modules[mod_idx]
         subjects = ready_subjects(year, module)
         if subj_idx >= len(subjects):
-            await query.edit_message_text("⚠️ المادة دي مش موجودة دلوقتي.")
+            await _edit_screen(context, query, user_id, "⚠️ المادة دي مش موجودة دلوقتي.")
             return
         subject = subjects[subj_idx]
         names = ready_lecture_keys(year, module, subject)
@@ -22703,7 +22747,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         header = f"🎓 <b>{year_label(year)} — {module} - {subject}</b>"
         if not names:
             header += "\n\n📭 لسه مفيش محاضرات هنا."
-        await query.edit_message_text(
+        await _edit_screen(context, query, user_id, 
             header, parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
         )
@@ -22715,8 +22759,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, year, mod_idx_str, subj_idx_str, lec_idx_str = _parts[:5]
         mod_idx, subj_idx, lec_idx = int(mod_idx_str), int(subj_idx_str), int(lec_idx_str)
         _lb_pg = int(_parts[5]) if len(_parts) > 5 and _parts[5].isdigit() else 0   # leaderboard page (Next / Back)
+        if PDF_FLOW.get(user_id, {}).get("step") != "building":
+            PDF_FLOW.pop(user_id, None)   # left the PDF steps: stop waiting for cover/frame uploads
         text, markup = _lecture_preview_view(year, mod_idx, subj_idx, lec_idx, user_id, _lb_pg)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await _edit_screen(context, query, user_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
         return
 
     # ── LECTURELINK: hand back a shareable https://t.me/<bot>?start=...
@@ -24176,6 +24222,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _maybe_award_curious(context, user_id)
         return
 
+    if query.data == "toggle_new_buttons":
+        entry = _get_settings_entry(user_id)
+        entry["new_buttons"] = not entry.get("new_buttons")
+        await save_settings()
+        await backup_settings_to_channel(context)
+        await _send_settings(context, user_id, query.message, edit=True, page=2)
+        return
+
     if query.data == "toggle_zikr":
         entry = _get_settings_entry(user_id)
         entry["zikr_reminders"] = not entry.get("zikr_reminders", False)
@@ -24548,6 +24602,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         home_row = [InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")]
         if not years:
             await query.edit_message_text("📭 مفيش سنين متاحة دلوقتي.", reply_markup=InlineKeyboardMarkup([home_row]))
+            return
+        if await _rich_quizzes(context, user_id, query.message.chat_id, years, query.message.message_id):
             return
         view = _locked_year_modules_view(user_id, years)
         if view:
@@ -25275,7 +25331,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         preview = _any_quicklink_preview(pending_payload, real_uid)
         if preview:
             text, markup = preview
-            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            await _screen(context, chat_id, real_uid, text, markup)
             return
 
     await send_home(context, chat_id, real_uid)
@@ -25292,52 +25348,201 @@ def _welcome_menu_text(nickname: str | None) -> str:
 
 # ── Rich-message home menu (Telegram rich messages: headings + buttons inside the text) ──
 HOME_BUTTON_NOTES = {
-    "menu_how":           "تعرف كويزي بيشتغل إزاي.",
-    "menu_quizzes":       "محاضراتك وأسئلتها، اختار وابدأ.",
-    "menu_mystats":       "مستواك وأرقامك لحد دلوقتي.",
-    "menu_settings":      "ظبط البوت على مزاجك.",
-    "menu_bookmarks":     "الأسئلة اللي حفظتها ترجعلها وقت ما تحب.",
-    "daily_quiz":         "جرعة أسئلة يومية تخليك فايق.",
-    "mistakes_bank_menu": "غلطاتك متجمعة في مكان واحد عشان تراجعها.",
-    "leaderboard_menu":   "شوف ترتيبك وسط زمايلك.",
-    "custom_quiz":        "اعمل كويز على مزاجك.",
+    "menu_quizzes":       "اختار محاضرة وابدأ !",
+    "menu_mystats":       "تابع مستواك وأحصائياتك !",
+    "daily_quiz":         "تحدي النهارده !",
+    "mistakes_bank_menu": "راجع غلطاتك !",
+    "menu_bookmarks":     "أسئلتك المحفوظة !",
+    "custom_quiz":        "كويز على مزاجك !",
+    "leaderboard_menu":   "شوف ترتيبك !",
+    "menu_settings":      "ظبط البوت على ذوقك !",
 }
+# first of each pair is on the RIGHT (the message is right-to-left)
+HOME_PAIRS = (("menu_quizzes", "menu_mystats"), ("daily_quiz", "mistakes_bank_menu"),
+              ("menu_bookmarks", "custom_quiz"), ("leaderboard_menu", "menu_settings"))
+HOME_BUTTON_WIDTH = 16   # characters per button (two share a line)
+
+def _wide(label: str) -> str:
+    """Rich buttons are only as wide as their text, so pad both sides with invisible blanks."""
+    pad = "\u2800" * max(0, (HOME_BUTTON_WIDTH - len(label) + 1) // 2)
+    return f"{pad}{label}{pad}"
+
+def _rich_button(b) -> dict:
+    button = {"text": _wide(b.text)}
+    style = getattr(b, "style", None) or (b.api_kwargs or {}).get("style")
+    if style:
+        button["style"] = style
+    button["url" if b.url else "callback_data"] = b.url or b.callback_data
+    return button
 
 def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
+    ltr = "\u200e"   # keeps the "!" of the English headings on the right side
     blocks = [{"type": "heading", "size": 1,
-               "text": "WELCOME TO THE QUIZICIAN!" if first_time else "WELCOME BACK!"}]
+               "text": ltr + ("WELCOME TO THE QUIZICIAN!" if first_time else "WELCOME BACK!") + ltr}]
     if WELCOME_GIF.get("file_id"):
         blocks.append({"type": "animation",
                        "animation": {"type": "animation", "media": WELCOME_GIF["file_id"]}})
     blocks.append({"type": "heading", "size": 4, "text": random.choice(QUIZZY_WELCOME_LINES)})
     blocks.append({"type": "paragraph",
                    "text": (f"منور يا {nickname}\n" if nickname else "") + "حابب تلم أي النهارده؟!"})
-    # built from the normal keyboard, so event / resume buttons show up here too
-    for row in start_menu_keyboard(user_id).inline_keyboard:
-        for b in row:
-            button = {"text": b.text}
-            style = getattr(b, "style", None) or (b.api_kwargs or {}).get("style")
-            if style:
-                button["style"] = style
-            if b.url:
-                button["url"] = b.url
-                note = "آخر الأخبار والتحديثات."
-            else:
-                button["callback_data"] = b.callback_data
-                note = HOME_BUTTON_NOTES.get(b.callback_data) or (
-                    "كمّل من حيث ما وقفت." if "Resume" in b.text else None)
-            blocks.append({"type": "buttons", "buttons": [button], "align": "center"})
-            if note:
-                blocks.append({"type": "paragraph", "text": note})
+    buttons = [b for row in start_menu_keyboard(user_id).inline_keyboard for b in row]
+    last = {b.callback_data: b for b in buttons if b.callback_data}
+    paired = [last.get(c) for pair in HOME_PAIRS for c in pair]
+    def add(row):
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+        notes = ["آخر الأخبار !" if b.url else HOME_BUTTON_NOTES.get(b.callback_data) for b in row]
+        if any(notes):
+            blocks.append({"type": "paragraph", "text": " ◈ ".join(n for n in notes if n)})
+    for b in buttons:   # event / resume buttons keep their own line on top
+        if not b.url and not any(b is p for p in paired):
+            add([b])
+    for pair in HOME_PAIRS:
+        row = [last[c] for c in pair if c in last]
+        if row:
+            add(row)
+    for b in buttons:   # the channel link, at the bottom
+        if b.url:
+            add([b])
+            blocks[-2]["buttons"][0]["style"] = "primary"
     return blocks
 
+# ── Rich versions of the Settings and Quizzes screens ("New buttons" only) ──
+SETTINGS_NOTES = {
+    # hub sections
+    "settings_page:2": "اسمك وسنتك وجامعتك وشكل الزراير.",
+    "settings_page:1": "طريقة إرسال الأسئلة وحلها.",
+    "settings_page:3": "التنبيهات والرياكشنز.",
+    "settings_page:4": "عننا، ادعمنا، وأحبابنا.",
+    # General
+    "edit_nickname":      "الاسم اللي هيظهر في الـ Leaderboard.",
+    "settings_year":      "غير سنتك (هيمسح بياناتك المحفوظة).",
+    "settings_uni":       "غير جامعتك (هيمسح بياناتك المحفوظة).",
+    "toggle_new_buttons": "ارجع للمنيو القديمة أو خليك على الجديدة.",
+    # Questions
+    "toggle_auto_next":         "الأسئلة تتبعت واحد واحد بدل مرة واحدة.",
+    "toggle_randomize":         "ترتيب الاختيارات يتغير كل مرة.",
+    "toggle_mix_written":       "الأسئلة المقالية تتخلط وسط الـ MCQ.",
+    "toggle_spaced_repetition": "السؤال اللي تغلط فيه يرجعلك بعد شوية (لازم Auto-Next).",
+    "toggle_question_timer":    "وقت محدد لكل سؤال قبل ما يتقفل.",
+    # Notifications
+    "toggle_reactions":          "كويزي يرد بإيموجي على رسايلك.",
+    "toggle_zikr":               "ذكر كل ٧ أسئلة.",
+    "toggle_achievement_notifs": "تنبيه لما تفتح achievement جديد.",
+    "toggle_daily_notifs":       "تنبيه الساعة 2 الضهر بالـ Daily Quiz الجديد.",
+    # Extras
+    "settings_about_us":   "اعرف مين ورا كويزي.",
+    "settings_support_us": "ساعدنا نكمل.",
+    "settings_adore":      "الناس اللي بنحبهم في الله.",
+    # Quizzes
+    "search_pick_year": "دور على أي محتوى بكلمة.",
+}
+
+def _plain(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+
+def _rich_rows(markup, per_line: int) -> list:
+    """Keyboard -> button blocks, each followed by its explanation line. Back / Home share the last line."""
+    buttons = [b for row in markup.inline_keyboard for b in row]
+    nav = [b for b in buttons if b.callback_data in ("back_home", "settings_page:0")]
+    main = [b for b in buttons if b not in nav]
+    blocks = []
+    for i in range(0, len(main), per_line):
+        row = main[i:i + per_line]
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+        notes = [SETTINGS_NOTES[b.callback_data] for b in row if b.callback_data in SETTINGS_NOTES]
+        if notes:
+            blocks.append({"type": "paragraph", "text": " ◈ ".join(notes)})
+    if nav:
+        blocks.append({"type": "divider"})
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in nav], "align": "center"})
+    return blocks
+
+async def _send_rich(context, chat_id: int, blocks: list, message_id: int | None = None) -> bool:
+    """False if Telegram refused it, so the caller can show the classic screen."""
+    api_kwargs = {"chat_id": chat_id,
+                  "rich_message": {"blocks": blocks, "is_rtl": True, "skip_entity_detection": True}}
+    if message_id:
+        api_kwargs["message_id"] = message_id
+    try:
+        await context.bot.do_api_request("editMessageText" if message_id else "sendRichMessage",
+                                         api_kwargs=api_kwargs)
+        return True
+    except Exception as e:
+        print("RICH SCREEN ERROR:", e)
+        return "not modified" in str(e).lower()
+
+def _is_rich(user_id: int) -> bool:
+    return bool(_get_settings_entry(user_id).get("new_buttons"))
+
+def _screen_blocks(text: str, markup) -> list:
+    if text.startswith("<code>"):   # the classic screens open with the ASCII cat
+        text = text.split("</code>", 1)[1]
+    head, _, rest = _plain(text).partition("\n")
+    blocks = [{"type": "heading", "size": 4, "text": head}]
+    if rest.strip():
+        blocks.append({"type": "paragraph", "text": rest.strip()})
+    rows, open_pair = [], False
+    for row in (markup.inline_keyboard if markup else []):
+        pairable = len(row) == 1 and (row[0].callback_data or "").startswith(("module:", "subject:", "search_mod:"))
+        if pairable and open_pair:
+            rows[-1].append(row[0])
+            open_pair = False
+        else:
+            rows.append(list(row))
+            open_pair = pairable
+    for row in rows:
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+    return blocks
+
+async def _screen(context, chat_id: int, user_id: int, text: str, markup=None,
+                  message_id: int | None = None, parse_mode=ParseMode.HTML) -> int | None:
+    """Edits message_id (or sends a new message) in the user's chosen style. Returns the message id."""
+    if _is_rich(user_id):
+        api_kwargs = {"chat_id": chat_id, "rich_message": {"blocks": _screen_blocks(text, markup),
+                                                           "is_rtl": True, "skip_entity_detection": True}}
+        if message_id:
+            api_kwargs["message_id"] = message_id
+        try:
+            result = await context.bot.do_api_request("editMessageText" if message_id else "sendRichMessage",
+                                                      api_kwargs=api_kwargs)
+            return message_id or result["message_id"]
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return message_id
+            print("RICH SCREEN ERROR:", e)
+    if message_id:
+        await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+                                            parse_mode=parse_mode, reply_markup=markup)
+        return message_id
+    sent = await context.bot.send_message(chat_id, text, parse_mode=parse_mode, reply_markup=markup)
+    return sent.message_id
+
+async def _edit_screen(context, query, user_id: int, text: str, parse_mode=None, reply_markup=None) -> None:
+    if _is_rich(user_id) and query.message:
+        await _screen(context, query.message.chat_id, user_id, text, reply_markup,
+                      query.message.message_id, parse_mode)
+    else:
+        await query.edit_message_text(text, parse_mode=parse_mode, reply_markup=reply_markup)
+
 async def send_home(context, chat_id: int, user_id: int, message_id: int | None = None) -> None:
-    """Sends (or edits into) the home menu. Falls back to the old text menu if Telegram refuses."""
+    """Sends (or edits into) the home menu: the classic one by default, the rich one with "New buttons"."""
     nickname = get_nickname(user_id)
+
+    async def classic():
+        kwargs = dict(chat_id=chat_id, text=_welcome_menu_text(nickname), parse_mode=ParseMode.HTML,
+                      reply_markup=start_menu_keyboard(user_id))
+        if message_id:
+            await context.bot.edit_message_text(message_id=message_id, **kwargs)
+        else:
+            await context.bot.send_message(**kwargs)
+
+    if not _get_settings_entry(user_id).get("new_buttons"):
+        await classic()
+        return
     first_time = not _get_settings_entry(user_id).get("seen_rich_home")
     api_kwargs = {"chat_id": chat_id,
                   "rich_message": {"blocks": _home_blocks(user_id, nickname, first_time),
-                                   "skip_entity_detection": True}}
+                                   "is_rtl": True, "skip_entity_detection": True}}
     if message_id:
         api_kwargs["message_id"] = message_id
     try:
@@ -25345,12 +25550,7 @@ async def send_home(context, chat_id: int, user_id: int, message_id: int | None 
                                          api_kwargs=api_kwargs)
     except Exception as e:
         print("RICH HOME ERROR:", e)
-        kwargs = dict(chat_id=chat_id, text=_welcome_menu_text(nickname), parse_mode=ParseMode.HTML,
-                      reply_markup=start_menu_keyboard(user_id))
-        if message_id:
-            await context.bot.edit_message_text(message_id=message_id, **kwargs)
-        else:
-            await context.bot.send_message(**kwargs)
+        await classic()
         return
     if first_time:
         _get_settings_entry(user_id)["seen_rich_home"] = True
@@ -29387,6 +29587,17 @@ async def _send_settings(context: ContextTypes.DEFAULT_TYPE, user_id: int, reply
         text = "✨ <b>الإعدادات — Extras</b>"
     else:
         text = "⚙️ <b>الإعدادات</b>\n\nاختار القسم:"
+
+    if _get_settings_entry(user_id).get("new_buttons"):
+        titles = {0: "⚙️ الإعدادات", 1: "❓ Questions", 2: "⚙️ General", 3: "🔔 Notifications", 4: "✨ Extras"}
+        blocks = [{"type": "heading", "size": 2, "text": titles.get(page, titles[0])}]
+        if page == 0:
+            blocks.append({"type": "paragraph", "text": "اختار القسم:"})
+        elif page == 2:   # current name / year / university
+            blocks.append({"type": "paragraph", "text": _plain(text.split("\n\n", 1)[1])})
+        blocks += _rich_rows(settings_menu_keyboard(user_id, page), 2 if page == 0 else 1)
+        if await _send_rich(context, reply_target.chat_id, blocks, reply_target.message_id if edit else None):
+            return
 
     send = reply_target.edit_text if edit else reply_target.reply_text
     await send(
