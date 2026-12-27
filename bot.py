@@ -6001,6 +6001,12 @@ STORAGE_INDEX: dict = load_storage_index()
 TEMPLATES_FILE = "pdf_templates.json"
 TEMPLATES: dict = _load_json_safe(TEMPLATES_FILE, dict, dict, "PDF TEMPLATES")
 
+WELCOME_GIF_FILE = "welcome_gif.json"
+WELCOME_GIF: dict = _load_json_safe(WELCOME_GIF_FILE, dict, dict, "WELCOME GIF")   # {"file_id": ...}
+
+async def save_welcome_gif():
+    await _write_json_serialized(WELCOME_GIF_FILE, lambda: dict(WELCOME_GIF))
+
 async def save_templates():
     await _write_json_serialized(TEMPLATES_FILE, lambda: copy.deepcopy(TEMPLATES), ensure_ascii=False)
 
@@ -6049,7 +6055,7 @@ async def backup_storage_to_channel(context: ContextTypes.DEFAULT_TYPE, force: b
         _backup_defer("storage", backup_storage_to_channel)
         return False
     _last_storage_backup_at = now
-    payload = {"users": list(USERS), "storage_index": STORAGE_INDEX, "templates": TEMPLATES}
+    payload = {"users": list(USERS), "storage_index": STORAGE_INDEX, "templates": TEMPLATES, "welcome_gif": WELCOME_GIF}
     # The analytics history (stats_history.json) travels in the same pinned
     # document — a zip of the files — so it needs no group of its own.
     # (The storage member keeps json.dumps's default separators, as before.)
@@ -6125,6 +6131,9 @@ async def restore_storage_from_channel(app) -> str:
         ):
             raise _RestoreInvalidArchitecture('expected {"users": [...], "storage_index": {...}}')
         USERS.update(payload.get("users", []))
+        if isinstance(payload.get("welcome_gif"), dict):
+            WELCOME_GIF.update(payload["welcome_gif"])
+            await save_welcome_gif()
         if isinstance(payload.get("templates"), dict):
             TEMPLATES.update(payload["templates"])
             await save_templates()
@@ -21316,7 +21325,7 @@ def _pdf_collect(year: str, lecture_key: str):
         item = {"type": "mcq", "q": st["question"], "options": list(st["options"]), "correct": st["correct_option_id"]}
         case = cases.get(mid)
         key = _case_dedupe_key(case.get("group"), case.get("content")) if case else None
-        text = [case["content"]] if case and key != last_case else []
+        text = [case["content"]] if case and (key is None or key != last_case) else []   # ungrouped cases have no key
         last_case = key
         if st.get("description"):
             text.append(st["description"])
@@ -23936,12 +23945,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ── START MENU BUTTONS ──────────────────────────────────────
     if query.data == "back_home":
-        await query.edit_message_text(
-            f"{quizzy_block(QUIZZY_HAPPY_ART, random.choice(QUIZZY_WELCOME_LINES))}\n\n"
-            "تحب تعمل أي؟!:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=start_menu_keyboard(user_id),
-        )
+        await send_home(context, query.message.chat_id, user_id, query.message.message_id)
         return
 
     if query.data == "menu_how":
@@ -24369,12 +24373,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=_welcome_menu_text(get_nickname(user_id)),
-            parse_mode=ParseMode.HTML,
-            reply_markup=start_menu_keyboard(user_id),
-        )
+        await send_home(context, query.message.chat_id, user_id)
         return
 
     if query.data in ("toggle_reactions", "toggle_auto_next", "toggle_randomize", "toggle_mix_written", "toggle_achievement_notifs", "toggle_spaced_repetition"):
@@ -25279,11 +25278,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
 
-    await update.message.reply_text(
-        _welcome_menu_text(nickname),
-        parse_mode=ParseMode.HTML,
-        reply_markup=start_menu_keyboard(real_uid),
-    )
+    await send_home(context, chat_id, real_uid)
 
 def _welcome_menu_text(nickname: str | None) -> str:
     """The main-menu greeting /start sends (Quizzy art + a random welcome
@@ -25294,6 +25289,102 @@ def _welcome_menu_text(nickname: str | None) -> str:
         f"{quizzy_block(QUIZZY_HAPPY_ART, random.choice(QUIZZY_WELCOME_LINES))}\n\n"
         f"{greeting}تحب تعمل أي؟!:"
     )
+
+# ── Rich-message home menu (Telegram rich messages: headings + buttons inside the text) ──
+HOME_BUTTON_NOTES = {
+    "menu_how":           "تعرف كويزي بيشتغل إزاي.",
+    "menu_quizzes":       "محاضراتك وأسئلتها، اختار وابدأ.",
+    "menu_mystats":       "مستواك وأرقامك لحد دلوقتي.",
+    "menu_settings":      "ظبط البوت على مزاجك.",
+    "menu_bookmarks":     "الأسئلة اللي حفظتها ترجعلها وقت ما تحب.",
+    "daily_quiz":         "جرعة أسئلة يومية تخليك فايق.",
+    "mistakes_bank_menu": "غلطاتك متجمعة في مكان واحد عشان تراجعها.",
+    "leaderboard_menu":   "شوف ترتيبك وسط زمايلك.",
+    "custom_quiz":        "اعمل كويز على مزاجك.",
+}
+
+def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
+    blocks = [{"type": "heading", "size": 1,
+               "text": "WELCOME TO THE QUIZICIAN!" if first_time else "WELCOME BACK!"}]
+    if WELCOME_GIF.get("file_id"):
+        blocks.append({"type": "animation",
+                       "animation": {"type": "animation", "media": WELCOME_GIF["file_id"]}})
+    blocks.append({"type": "heading", "size": 4, "text": random.choice(QUIZZY_WELCOME_LINES)})
+    blocks.append({"type": "paragraph",
+                   "text": (f"منور يا {nickname}\n" if nickname else "") + "حابب تلم أي النهارده؟!"})
+    # built from the normal keyboard, so event / resume buttons show up here too
+    for row in start_menu_keyboard(user_id).inline_keyboard:
+        for b in row:
+            button = {"text": b.text}
+            style = getattr(b, "style", None) or (b.api_kwargs or {}).get("style")
+            if style:
+                button["style"] = style
+            if b.url:
+                button["url"] = b.url
+                note = "آخر الأخبار والتحديثات."
+            else:
+                button["callback_data"] = b.callback_data
+                note = HOME_BUTTON_NOTES.get(b.callback_data) or (
+                    "كمّل من حيث ما وقفت." if "Resume" in b.text else None)
+            blocks.append({"type": "buttons", "buttons": [button], "align": "center"})
+            if note:
+                blocks.append({"type": "paragraph", "text": note})
+    return blocks
+
+async def send_home(context, chat_id: int, user_id: int, message_id: int | None = None) -> None:
+    """Sends (or edits into) the home menu. Falls back to the old text menu if Telegram refuses."""
+    nickname = get_nickname(user_id)
+    first_time = not _get_settings_entry(user_id).get("seen_rich_home")
+    api_kwargs = {"chat_id": chat_id,
+                  "rich_message": {"blocks": _home_blocks(user_id, nickname, first_time),
+                                   "skip_entity_detection": True}}
+    if message_id:
+        api_kwargs["message_id"] = message_id
+    try:
+        await context.bot.do_api_request("editMessageText" if message_id else "sendRichMessage",
+                                         api_kwargs=api_kwargs)
+    except Exception as e:
+        print("RICH HOME ERROR:", e)
+        kwargs = dict(chat_id=chat_id, text=_welcome_menu_text(nickname), parse_mode=ParseMode.HTML,
+                      reply_markup=start_menu_keyboard(user_id))
+        if message_id:
+            await context.bot.edit_message_text(message_id=message_id, **kwargs)
+        else:
+            await context.bot.send_message(**kwargs)
+        return
+    if first_time:
+        _get_settings_entry(user_id)["seen_rich_home"] = True
+        await save_settings()
+        await backup_settings_to_channel(context)
+
+# ── /welcomegif — admins set the GIF shown on the home menu ──
+AWAITING_WELCOME_GIF: set = set()
+
+async def _set_welcome_gif(update: Update, context, animation) -> None:
+    AWAITING_WELCOME_GIF.discard(update.effective_user.id)
+    WELCOME_GIF["file_id"] = animation.file_id
+    await save_welcome_gif()
+    await backup_storage_to_channel(context, force=True)
+    await update.message.reply_text("✅ الـ GIF اتحفظ. ابعت /start تشوفه.")
+
+async def welcomegif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private" or not is_admin(update):
+        return
+    replied = update.message.reply_to_message
+    if replied and replied.animation:
+        await _set_welcome_gif(update, context, replied.animation)
+        return
+    AWAITING_WELCOME_GIF.add(update.effective_user.id)
+    await update.message.reply_text("ابعت الـ GIF.")
+
+class _WelcomeGifFilter(filters.MessageFilter):
+    def filter(self, message) -> bool:
+        return (message.chat.type == "private" and message.from_user is not None
+                and message.from_user.id in AWAITING_WELCOME_GIF)
+
+async def welcomegif_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _set_welcome_gif(update, context, update.message.animation)
+    raise ApplicationHandlerStop
 
 async def preview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/preview — admin-only walkthrough of exactly what a brand-new
@@ -30902,6 +30993,8 @@ app.add_handler(CallbackQueryHandler(backup_alert_cb, pattern=r"^" + BKALERT_CB 
 app.add_handler(CommandHandler("reset_analytics",   reset_analytics_cmd))
 app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
 app.add_handler(CommandHandler("template",       template_cmd))
+app.add_handler(CommandHandler("welcomegif",     welcomegif_cmd))
+app.add_handler(MessageHandler(_WelcomeGifFilter() & filters.ANIMATION, welcomegif_receive), group=-1)
 app.add_handler(MessageHandler(_TemplateFilter() & filters.Document.PDF, template_doc), group=-1)
 app.add_handler(CallbackQueryHandler(template_year_cb, pattern=r"^tpl:"), group=-1)
 app.add_handler(MessageHandler(_PdfFilesFilter() & (filters.PHOTO | filters.Document.PDF | filters.Document.IMAGE), pdf_own_files), group=-1)
