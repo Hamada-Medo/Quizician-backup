@@ -25357,10 +25357,22 @@ HOME_BUTTON_NOTES = {
     "leaderboard_menu":   "شوف ترتيبك !",
     "menu_settings":      "ظبط البوت على ذوقك !",
 }
-# first of each pair is on the RIGHT (the message is right-to-left)
-HOME_PAIRS = (("menu_quizzes", "menu_mystats"), ("daily_quiz", "mistakes_bank_menu"),
-              ("menu_bookmarks", "custom_quiz"), ("leaderboard_menu", "menu_settings"))
+# (LEFT, RIGHT) — button rows are not mirrored by right-to-left, only the text is
+HOME_PAIRS = (("menu_mystats", "menu_quizzes"), ("mistakes_bank_menu", "daily_quiz"),
+              ("custom_quiz", "menu_bookmarks"), ("leaderboard_menu", "menu_settings"))
 HOME_BUTTON_WIDTH = 16   # characters per button (two share a line)
+
+def _note_line(notes: list) -> dict:
+    """The centred explanation under a row of buttons. `notes` is in BUTTON order (left to right);
+    the shorter side is padded with invisible blanks so the bold ◈ sits in the middle."""
+    if len(notes) == 1:
+        return {"type": "pullquote", "text": notes[0]}
+    left, right = notes
+    gap = "\u2800" * abs(len(left) - len(right))
+    pad_right, pad_left = (gap, "") if len(right) < len(left) else ("", gap)
+    return {"type": "pullquote",
+            "text": ["\u200f" + pad_right + right + " ", {"type": "bold", "text": "◈"},
+                     " " + left + pad_left + "\u200f"]}
 
 def _wide(label: str) -> str:
     """Rich buttons are only as wide as their text, so pad both sides with invisible blanks."""
@@ -25385,14 +25397,16 @@ def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
     blocks.append({"type": "heading", "size": 4, "text": random.choice(QUIZZY_WELCOME_LINES)})
     blocks.append({"type": "paragraph",
                    "text": (f"منور يا {nickname}\n" if nickname else "") + "حابب تلم أي النهارده؟!"})
+    blocks.append({"type": "divider"})
     buttons = [b for row in start_menu_keyboard(user_id).inline_keyboard for b in row]
     last = {b.callback_data: b for b in buttons if b.callback_data}
     paired = [last.get(c) for pair in HOME_PAIRS for c in pair]
     def add(row):
         blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
-        notes = ["آخر الأخبار !" if b.url else HOME_BUTTON_NOTES.get(b.callback_data) for b in row]
-        if any(notes):
-            blocks.append({"type": "paragraph", "text": " ◈ ".join(n for n in notes if n)})
+        notes = ["تابع الحبشتكنات اللي بننزلها !" if b.url else HOME_BUTTON_NOTES.get(b.callback_data) for b in row]
+        notes = [n for n in notes if n]
+        if notes:
+            blocks.append(_note_line(notes))
     for b in buttons:   # event / resume buttons keep their own line on top
         if not b.url and not any(b is p for p in paired):
             add([b])
@@ -25402,6 +25416,7 @@ def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
             add(row)
     for b in buttons:   # the channel link, at the bottom
         if b.url:
+            blocks.append({"type": "divider"})
             add([b])
             blocks[-2]["buttons"][0]["style"] = "primary"
     return blocks
@@ -25451,7 +25466,7 @@ def _rich_rows(markup, per_line: int) -> list:
         blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
         notes = [SETTINGS_NOTES[b.callback_data] for b in row if b.callback_data in SETTINGS_NOTES]
         if notes:
-            blocks.append({"type": "paragraph", "text": " ◈ ".join(notes)})
+            blocks.append(_note_line(notes))
     if nav:
         blocks.append({"type": "divider"})
         blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in nav], "align": "center"})
@@ -25474,6 +25489,10 @@ async def _send_rich(context, chat_id: int, blocks: list, message_id: int | None
 def _is_rich(user_id: int) -> bool:
     return bool(_get_settings_entry(user_id).get("new_buttons"))
 
+def _text_width(label: str) -> float:
+    """Rough on-screen width, counted in average characters (one blank ≈ 1)."""
+    return sum(0.5 if c in " .,:;'|!il()-" else 1.4 if c in "mwMW" or ord(c) > 0x1F000 else 1 for c in label)
+
 def _screen_blocks(text: str, markup) -> list:
     if text.startswith("<code>"):   # the classic screens open with the ASCII cat
         text = text.split("</code>", 1)[1]
@@ -25490,8 +25509,17 @@ def _screen_blocks(text: str, markup) -> list:
         else:
             rows.append(list(row))
             open_pair = pairable
+    # lecture buttons: all as wide as the longest one
+    def is_lecture(row):
+        data = row[0].callback_data or ""
+        return len(row) == 1 and data.startswith("lecture:") and data.count(":") == 4
+    widest = max((_text_width(row[0].text) for row in rows if is_lecture(row)), default=0)
     for row in rows:
-        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+        buttons = [_rich_button(b) for b in row]
+        if is_lecture(row):
+            pad = "\u2800" * round((widest - _text_width(row[0].text)) / 2)
+            buttons[0]["text"] = f"{pad}{row[0].text}{pad}" if pad else row[0].text
+        blocks.append({"type": "buttons", "buttons": buttons, "align": "center"})
     return blocks
 
 async def _screen(context, chat_id: int, user_id: int, text: str, markup=None,
