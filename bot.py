@@ -21554,9 +21554,9 @@ async def _pdf_fail(context, user_id: int) -> None:
 PDF_DESIGNS = {
     "arcane":   ("Arcane",       8434, "purple"),
     "grimoire": ("Grimoire",     8436, "red"),
-    "circuit":  ("Circuit",      8438, "green"),
+    "circuit":  ("Circuit",      8440, "green"),
     "sticky":   ("Sticky Times", 8432, "orange"),
-    "arcade":   ("Arcade",       8440, "blue"),
+    "arcade":   ("Arcade",       8438, "blue"),
     "eclipse":  ("Eclipse",      8442, "slate"),
 }
 _DESIGN_FILE_IDS: dict = {}
@@ -25402,16 +25402,6 @@ def _welcome_menu_text(nickname: str | None) -> str:
     )
 
 # ── Rich-message home menu (Telegram rich messages: headings + buttons inside the text) ──
-HOME_BUTTON_NOTES = {
-    "menu_quizzes":       "اختار محاضرة وابدأ !",
-    "menu_mystats":       "تابع مستواك وأحصائياتك !",
-    "daily_quiz":         "تحدي النهارده !",
-    "mistakes_bank_menu": "راجع غلطاتك !",
-    "menu_bookmarks":     "أسئلتك المحفوظة !",
-    "custom_quiz":        "كويز على مزاجك !",
-    "leaderboard_menu":   "شوف ترتيبك !",
-    "menu_settings":      "ظبط البوت على ذوقك !",
-}
 # (LEFT, RIGHT) — button rows are not mirrored by right-to-left, only the text is
 HOME_PAIRS = (("menu_mystats", "menu_quizzes"), ("mistakes_bank_menu", "daily_quiz"),
               ("custom_quiz", "menu_bookmarks"), ("leaderboard_menu", "menu_settings"))
@@ -25495,10 +25485,8 @@ def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
     paired = [last.get(c) for pair in HOME_PAIRS for c in pair]
     def add(row):
         blocks.append({"type": "buttons", "buttons": [_rich_button(b, len(row)) for b in row], "align": "center"})
-        notes = ["تابع الحبشتكنات اللي بننزلها !" if b.url else HOME_BUTTON_NOTES.get(b.callback_data) for b in row]
-        notes = [n for n in notes if n]
-        if notes:
-            blocks.append(_note_line(notes))
+        if row[0].url:   # no explanation lines under the other buttons: they never lined up
+            blocks.append({"type": "paragraph", "text": "تابع الحبشتكنات اللي بننزلها !"})
     for b in buttons:   # event / resume buttons keep their own line on top
         if not b.url and not any(b is p for p in paired):
             add([b])
