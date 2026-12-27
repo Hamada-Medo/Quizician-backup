@@ -20613,7 +20613,7 @@ def _eq_question_view(year: str, mod_idx: int, subj_idx: int, lec_idx: int, mid:
          if _eq_has_attachment(entry, mid) else []) + [
         [InlineKeyboardButton("🗑 Delete this poll", callback_data=f"eqdel:{idx}")],
         [InlineKeyboardButton("➕ Insert new poll after", callback_data=f"eqins:{idx}")],
-        [InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
+        [InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{_eq_page_of(entry, mid)}")],
     ]
     text = (f"✏️ <b>{html.escape(str(entry['name']))}</b> — سؤال {q_pos + 1}/{len(ids)}\n\n"
             f"❓ {preview}\n\n"
@@ -20912,7 +20912,13 @@ EQ_LIST_PAGE_SIZE = 40   # threshold (question count) above which the
                           # message — see the "if total <= EQ_LIST_PAGE_SIZE"
                           # guard below.
 
-def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, highlight_mid=None):
+EQ_PAGED_OVER = 90    # a keyboard holds 100 buttons at most, so longer lectures are paged
+EQ_NAV_PAGE   = 50    # questions per page (also keeps the text under Telegram's 4096 limit)
+
+def _eq_page_of(entry: dict, mid: int) -> int:
+    return entry["ids"].index(mid) // EQ_NAV_PAGE + 1 if mid in entry["ids"] else 1
+
+def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, highlight_mid=None, page=None):
     """Builds the /edit_quiz "اختار رقم السؤال اللي عايز تعدله" screen for a
     lecture — first 60 chars of each question (blank line between), plus a
     numbered grid of buttons. Returns a list of one or two (text, markup)
@@ -20932,9 +20938,18 @@ def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, 
 
     poll_status_by_mid = {v["message_id"]: v for v in QUIZ_POLL_STATUS[year].values() if v["lecture"] == lecture_key}
     att_marks = _eq_attachment_marks(entry)   # mid -> "🖼" / "📄" / "🖼📄" for questions with an attachment
+    written = entry.get("written") or []
+    total_entries = len(ids) + len(written)
+    paged = total_entries > EQ_PAGED_OVER
+    max_page = -(-total_entries // EQ_NAV_PAGE) if paged else 1
+    if page is None:
+        page = _eq_page_of(entry, highlight_mid) if paged and highlight_mid is not None else 1
+    page = max(1, min(page, max_page))
+    start, end = ((page - 1) * EQ_NAV_PAGE, page * EQ_NAV_PAGE) if paged else (0, total_entries)
+
     all_lines = []
     number_buttons, row = [], []
-    for i, mid in enumerate(ids, 1):
+    for i, mid in list(enumerate(ids, 1))[start:end]:
         status = poll_status_by_mid.get(mid)
         preview = html.escape(status["question"][:60]) if status and status.get("question") else "؟؟؟"
         mark = att_marks.get(mid, "")
@@ -20951,7 +20966,7 @@ def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, 
     # the polls in ids — listed after the polls as W1, W2, ... Tapping one
     # opens its own preview with a delete button (eqw:/eqwdel: below).
     w_row = []
-    for j, w in enumerate(entry.get("written") or [], 1):
+    for j, w in list(enumerate(written, 1))[max(0, start - len(ids)):max(0, end - len(ids))]:
         wid = w.get("id")
         label = html.escape(str(w.get("title") or w.get("content") or "؟؟؟")[:60])
         all_lines.append(f"📝 W{j}. {label}")
@@ -20965,6 +20980,13 @@ def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, 
         number_buttons.append(w_row)
     total = len(all_lines)   # polls + written, for the split-in-two threshold below
 
+    if paged:
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton("⬅️ Previous page", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{page - 1}"))
+        if page < max_page:
+            nav.append(InlineKeyboardButton("Next page ➡️", callback_data=f"eqlecture:{year}:{mod_idx}:{subj_idx}:{lec_idx}:{page + 1}"))
+        number_buttons.append(nav)
     number_buttons.append([InlineKeyboardButton(
         "➕ Tail poll", callback_data=f"eqtail:{year}:{mod_idx}:{subj_idx}:{lec_idx}"
     )])
@@ -20978,6 +21000,8 @@ def _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry, 
     header = f"✏️ <b>{entry['name']}</b> — اختار رقم السؤال اللي عايز تعدله:\n\n"
     if att_marks:
         header += "🖼 = فيه صورة · 📄 = فيه Case study\n\n"
+    if paged:
+        return [(header + f"صفحة {page}/{max_page}\n\n" + "\n\n".join(all_lines), full_markup)]
     if total <= EQ_LIST_PAGE_SIZE:
         return [(header + "\n\n".join(all_lines), full_markup)]
 
@@ -21388,7 +21412,7 @@ async def _pdf_backfill(context, year: str, lecture_key: str, mids: list, chat_i
             print(f"PDF BACKFILL ERROR ({year} {mid}):", e)
     await save_quiz_poll_status(year)
 
-async def _pdf_publish(context, year: str, lecture_key: str, user_id: int, flip: bool, files_in: dict) -> None:
+async def _pdf_publish(context, year: str, lecture_key: str, user_id: int, flip: bool, files_in: dict, theme: str = "purple") -> None:
     items, missing = _pdf_collect(year, lecture_key)
     if missing:
         await _pdf_backfill(context, year, lecture_key, missing, user_id)
@@ -21414,7 +21438,7 @@ async def _pdf_publish(context, year: str, lecture_key: str, user_id: int, flip:
         for member, fid in files_in.items():   # template.pdf, or cover.jpg + frame.jpg
             tg_file = await context.bot.get_file(fid)
             zf.writestr(member, bytes(await tg_file.download_as_bytearray()))
-        zf.writestr("lecture.json", json.dumps({"name": name, "items": out, "flip": flip}, ensure_ascii=False))
+        zf.writestr("lecture.json", json.dumps({"name": name, "items": out, "flip": flip, "theme": theme}, ensure_ascii=False))
     await context.bot.send_document(f"@{PDF_BOT_USERNAME}", document=buf.getvalue(), filename="lecture.zip",
                                     caption=f"lecture:{user_id}")
 
@@ -21526,12 +21550,34 @@ async def _pdf_fail(context, user_id: int) -> None:
     await _screen(context, st["chat"] if st else user_id, user_id,
                   "⚠️ معرفتش أجهز الـ PDF دلوقتي، جرّب تاني.", markup, st["msg"] if st else None)
 
+# key -> (button name, message id of the template PDF in the storage group, text colour theme in the PDF bot)
+PDF_DESIGNS = {
+    "arcane":   ("Arcane",       8434, "purple"),
+    "grimoire": ("Grimoire",     8436, "red"),
+    "circuit":  ("Circuit",      8438, "green"),
+    "sticky":   ("Sticky Times", 8432, "orange"),
+    "arcade":   ("Arcade",       8440, "blue"),
+    "eclipse":  ("Eclipse",      8442, "slate"),
+}
+_DESIGN_FILE_IDS: dict = {}
+
+async def _design_file_id(context, key: str) -> str:
+    """Bots can't read a message by id, so forward it inside the storage group once and delete the copy."""
+    if key not in _DESIGN_FILE_IDS:
+        copy_msg = await context.bot.forward_message(STORAGE_GROUP_ID, STORAGE_GROUP_ID, PDF_DESIGNS[key][1],
+                                                     disable_notification=True)
+        try:
+            _DESIGN_FILE_IDS[key] = copy_msg.document.file_id
+        finally:
+            await copy_msg.delete()
+    return _DESIGN_FILE_IDS[key]
+
 async def _pdf_callback(context, query) -> None:
     """📄 Generate lecture PDF: progress bar, then the cover/frame question, all in the same message."""
     _, year, uid = query.data.split(":")
     lecture_key = next((k for k, e in QUIZ_INDEX.get(year, {}).items() if e.get("uid") == uid), None)
     user_id = query.from_user.id
-    if not PDF_BOT_USERNAME or year not in TEMPLATES or lecture_key is None or not query.message:
+    if not PDF_BOT_USERNAME or lecture_key is None or not query.message:
         await context.bot.send_message(user_id, "⚠️ المحاضرة دي مش متاحة دلوقتي.")
         return
     if PDF_FLOW.get(user_id, {}).get("step") == "building":
@@ -21543,8 +21589,9 @@ async def _pdf_callback(context, query) -> None:
     PDF_FLOW[user_id] = {"year": year, "key": lecture_key, "step": "choose", "files": {},
                          "chat": chat_id, "msg": message_id,
                          "back": f"lecture:{year}:{loc[0]}:{loc[1]}:{loc[2]}" if loc else "back_home"}
-    await _pdf_show(context, user_id, "حابب تغير الCover والFrame؟", InlineKeyboardMarkup([
-        [InlineKeyboardButton("أستخدم الأساسي", callback_data="qpdf:default")],
+    designs = [InlineKeyboardButton(name, callback_data=f"qpdf:{key}") for key, (name, _, _) in PDF_DESIGNS.items()]
+    await _pdf_show(context, user_id, "حابب تغير الCover والFrame؟", InlineKeyboardMarkup(
+        [designs[i:i + 2] for i in range(0, len(designs), 2)] + [
         [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qpdf:own")],
         _pdf_back(PDF_FLOW[user_id]),
     ]))
@@ -21562,17 +21609,23 @@ async def _pdf_choice(context, query) -> None:
     st = PDF_FLOW.get(user_id)
     if not st or not query.message or query.message.message_id != st["msg"]:
         return
-    if st["step"] == "choose" and action in ("default", "own"):
-        template = TEMPLATES.get(st["year"], {}).get("file_id")
-        if action == "default":
-            st["files"] = {"template.pdf": template} if template else {}
-            await _pdf_ask_box(context, user_id)
-        else:
-            st["step"], st["since"] = "files", time.time()
-            await _pdf_show(context, user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم",
-                            InlineKeyboardMarkup([_pdf_back(st)]))
-            if template:
-                await context.bot.send_document(user_id, document=template)
+    if st["step"] == "choose" and action in PDF_DESIGNS:
+        try:
+            st["files"] = {"template.pdf": await _design_file_id(context, action)}
+        except Exception as e:
+            print(f"PDF DESIGN ERROR ({action}):", e)
+            await _send_toast_message(context, user_id, "⚠️ التصميم ده مش متاح دلوقتي، اختار غيره.")
+            return
+        st["theme"] = PDF_DESIGNS[action][2]
+        await _pdf_ask_box(context, user_id)
+    elif st["step"] == "choose" and action == "own":
+        st["step"], st["since"] = "files", time.time()
+        await _pdf_show(context, user_id, "أبعت pdf الكڤر والفريم شبه ده\nأو أبعت صورتين للكڤر والفريم",
+                        InlineKeyboardMarkup([_pdf_back(st)]))
+        try:
+            await context.bot.send_document(user_id, document=await _design_file_id(context, "arcane"))
+        except Exception as e:
+            print("PDF EXAMPLE ERROR:", e)
     elif st["step"] == "box" and action in ("flip", "normal"):
         st["step"] = "building"
         try:
@@ -21580,7 +21633,8 @@ async def _pdf_choice(context, query) -> None:
                 await _pdf_show(context, user_id, "حالا يا جميل" + " ." * n)
                 if n < 3:
                     await asyncio.sleep(0.8)
-            await _pdf_publish(context, st["year"], st["key"], user_id, action == "flip", st["files"])
+            await _pdf_publish(context, st["year"], st["key"], user_id, action == "flip", st["files"],
+                               st.get("theme", "purple"))
         except Exception as e:
             print("PDF HANDOFF ERROR:", e)
             await _pdf_fail(context, user_id)
@@ -21695,7 +21749,7 @@ def _lecture_preview_view(
                                                   callback_data=f"retake_wrong:{year}:{mod_idx}:{subj_idx}:{lec_idx}")]]
     buttons = ([nav] if nav else []) + [
         [InlineKeyboardButton("▶️ ابدأ المحاضرة", callback_data=f"lecturego:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
-    ] + ([[_pdf_button(year, lecture_key)]] if PDF_BOT_USERNAME and year in TEMPLATES else []) + _retake_rows + [
+    ] + ([[_pdf_button(year, lecture_key)]] if PDF_BOT_USERNAME else []) + _retake_rows + [
         [InlineKeyboardButton("❌ إلغاء", callback_data=f"subject:{year}:{mod_idx}:{subj_idx}")],
         [InlineKeyboardButton("🔗 لينك سريع للمحاضرة", callback_data=f"lecturelink:{year}:{mod_idx}:{subj_idx}:{lec_idx}")],
     ]
@@ -23470,7 +23524,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── EQLECTURE: list this lecture's questions (split across two
     # messages for a long lecture — see _eq_lecture_list_view) ──
     if query.data.startswith("eqlecture:"):
-        _, year, mod_idx_str, subj_idx_str, lec_idx_str = query.data.split(":")
+        _, year, mod_idx_str, subj_idx_str, lec_idx_str, *page_part = query.data.split(":")
         mod_idx, subj_idx, lec_idx = int(mod_idx_str), int(subj_idx_str), int(lec_idx_str)
         if year not in YEARS or not year_channel_id(year):
             await query.edit_message_text("⚠️ السنة دي مش متاحة دلوقتي.")
@@ -23502,7 +23556,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        parts = _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry)
+        parts = _eq_lecture_list_view(year, mod_idx, subj_idx, lec_idx, lecture_key, entry,
+                                      page=int(page_part[0]) if page_part else None)
         first_text, first_markup = parts[0]
         await query.edit_message_text(first_text, parse_mode=ParseMode.HTML, reply_markup=first_markup)
         for extra_text, extra_markup in parts[1:]:
@@ -25360,27 +25415,64 @@ HOME_BUTTON_NOTES = {
 # (LEFT, RIGHT) — button rows are not mirrored by right-to-left, only the text is
 HOME_PAIRS = (("menu_mystats", "menu_quizzes"), ("mistakes_bank_menu", "daily_quiz"),
               ("custom_quiz", "menu_bookmarks"), ("leaderboard_menu", "menu_settings"))
-HOME_BUTTON_WIDTH = 16   # characters per button (two share a line)
+
+_ASCII_WIDTHS = dict(zip(map(chr, range(32, 127)), (
+    25,26,32,60,57,74,64,17,35,35,44,56,22,34,28,39, 57,57,57,57,57,57,57,57,57,57, 26,24,51,56,52,49,90,
+    66,63,65,65,56,55,68,71,28,56,63,54,87,71,69,64,69,63,61,61,65,65,88,63,61,60, 27,42,27,43,45,32,
+    54,56,52,56,54,35,57,56,25,25,52,25,87,56,57,56,57,35,51,33,56,50,74,50,49,50, 33,25,33,66)))
+_BLANK, _HAIR = "\u2800", "\u200a"
+_BLANK_W, _HAIR_W = 69, 10      # measured from a phone screenshot
+_FULL_BUTTON = 2050             # label room of a button that fills the screen; raise to widen
+_BUTTON_EDGE, _BUTTON_GAP = 290, 60
+_NOTE_LINE = 2200               # one line of explanation text
+
+def _text_width(text: str) -> int:
+    total = 0
+    for c in text:
+        if c in _ASCII_WIDTHS:
+            total += _ASCII_WIDTHS[c]
+        elif "\u0600" <= c <= "\u06ff":
+            total += 0 if "\u064b" <= c <= "\u065f" else 43
+        elif ord(c) >= 0x1F000 or "\u2600" <= c <= "\u27bf" or c in "\u2049\u203c\u2b05":
+            total += 118
+        elif c not in "\ufe0f\u200d\u200e\u200f":
+            total += 57
+    return total
+
+def _blank_pad(width: float) -> str:
+    """Invisible filler of about `width`: whole blanks outside, hair spaces inside (outer spaces get trimmed)."""
+    if width < _BLANK_W / 2:
+        return ""
+    blanks = max(1, int(width // _BLANK_W))
+    return _BLANK * blanks + _HAIR * max(0, round((width - blanks * _BLANK_W) / _HAIR_W))
+
+def _wide(label: str, per_row: int = 1) -> str:
+    """Pads a label so every button with `per_row` buttons on its line comes out the same size."""
+    full = _FULL_BUTTON + _BUTTON_EDGE
+    target = (full - _BUTTON_GAP * (per_row - 1)) / per_row - _BUTTON_EDGE
+    pad = _blank_pad((target - _text_width(label)) / 2)
+    return f"{pad}{label}{pad[::-1]}"
 
 def _note_line(notes: list) -> dict:
-    """The centred explanation under a row of buttons. `notes` is in BUTTON order (left to right);
-    the shorter side is padded with invisible blanks so the bold ◈ sits in the middle."""
+    """The centred explanation under a row of buttons, one plain line (no quote box).
+    `notes` is in BUTTON order (left to right); each sits under its button, the bold ◈ between."""
+    mark = "\u200f"
     if len(notes) == 1:
-        return {"type": "pullquote", "text": notes[0]}
+        pad = _blank_pad((_NOTE_LINE - _text_width(notes[0])) / 2)
+        return {"type": "paragraph", "text": mark + pad + notes[0] + pad[::-1] + mark}
     left, right = notes
-    gap = "\u2800" * abs(len(left) - len(right))
-    pad_right, pad_left = (gap, "") if len(right) < len(left) else ("", gap)
-    return {"type": "pullquote",
-            "text": ["\u200f" + pad_right + right + " ", {"type": "bold", "text": "◈"},
-                     " " + left + pad_left + "\u200f"]}
+    wl, wr = _text_width(left), _text_width(right)
+    half = (_NOTE_LINE - 150) / 2
+    room = max(0, _NOTE_LINE - 150 - wl - wr)
+    want_l, want_r = max(0, half - wl), max(0, half - wr)
+    scale = min(1, room / (want_l + want_r)) if want_l + want_r else 0
+    pl, pr = _blank_pad(want_l * scale / 2), _blank_pad(want_r * scale / 2)
+    return {"type": "paragraph", "text": [mark + pr + mark + right + mark + pr[::-1] + mark + " ",
+                                          {"type": "bold", "text": "◈"},
+                                          " " + mark + pl + mark + left + mark + pl[::-1] + mark]}
 
-def _wide(label: str) -> str:
-    """Rich buttons are only as wide as their text, so pad both sides with invisible blanks."""
-    pad = "\u2800" * max(0, (HOME_BUTTON_WIDTH - len(label) + 1) // 2)
-    return f"{pad}{label}{pad}"
-
-def _rich_button(b) -> dict:
-    button = {"text": _wide(b.text)}
+def _rich_button(b, per_row: int = 1) -> dict:
+    button = {"text": _wide(b.text, per_row)}
     style = getattr(b, "style", None) or (b.api_kwargs or {}).get("style")
     if style:
         button["style"] = style
@@ -25402,7 +25494,7 @@ def _home_blocks(user_id: int, nickname: str | None, first_time: bool) -> list:
     last = {b.callback_data: b for b in buttons if b.callback_data}
     paired = [last.get(c) for pair in HOME_PAIRS for c in pair]
     def add(row):
-        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b, len(row)) for b in row], "align": "center"})
         notes = ["تابع الحبشتكنات اللي بننزلها !" if b.url else HOME_BUTTON_NOTES.get(b.callback_data) for b in row]
         notes = [n for n in notes if n]
         if notes:
@@ -25463,13 +25555,13 @@ def _rich_rows(markup, per_line: int) -> list:
     blocks = []
     for i in range(0, len(main), per_line):
         row = main[i:i + per_line]
-        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in row], "align": "center"})
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b, len(row)) for b in row], "align": "center"})
         notes = [SETTINGS_NOTES[b.callback_data] for b in row if b.callback_data in SETTINGS_NOTES]
         if notes:
             blocks.append(_note_line(notes))
     if nav:
         blocks.append({"type": "divider"})
-        blocks.append({"type": "buttons", "buttons": [_rich_button(b) for b in nav], "align": "center"})
+        blocks.append({"type": "buttons", "buttons": [_rich_button(b, len(nav)) for b in nav], "align": "center"})
     return blocks
 
 async def _send_rich(context, chat_id: int, blocks: list, message_id: int | None = None) -> bool:
@@ -25489,10 +25581,6 @@ async def _send_rich(context, chat_id: int, blocks: list, message_id: int | None
 def _is_rich(user_id: int) -> bool:
     return bool(_get_settings_entry(user_id).get("new_buttons"))
 
-def _text_width(label: str) -> float:
-    """Rough on-screen width, counted in average characters (one blank ≈ 1)."""
-    return sum(0.5 if c in " .,:;'|!il()-" else 1.4 if c in "mwMW" or ord(c) > 0x1F000 else 1 for c in label)
-
 def _screen_blocks(text: str, markup) -> list:
     if text.startswith("<code>"):   # the classic screens open with the ASCII cat
         text = text.split("</code>", 1)[1]
@@ -25509,16 +25597,13 @@ def _screen_blocks(text: str, markup) -> list:
         else:
             rows.append(list(row))
             open_pair = pairable
-    # lecture buttons: all as wide as the longest one
     def is_lecture(row):
         data = row[0].callback_data or ""
         return len(row) == 1 and data.startswith("lecture:") and data.count(":") == 4
-    widest = max((_text_width(row[0].text) for row in rows if is_lecture(row)), default=0)
-    for row in rows:
-        buttons = [_rich_button(b) for b in row]
-        if is_lecture(row):
-            pad = "\u2800" * round((widest - _text_width(row[0].text)) / 2)
-            buttons[0]["text"] = f"{pad}{row[0].text}{pad}" if pad else row[0].text
+    for i, row in enumerate(rows):
+        buttons = [_rich_button(b, len(row)) for b in row]
+        if i and is_lecture(row) and is_lecture(rows[i - 1]):
+            blocks.append({"type": "divider"})
         blocks.append({"type": "buttons", "buttons": buttons, "align": "center"})
     return blocks
 
@@ -31231,11 +31316,8 @@ app.add_handler(CallbackQueryHandler(import_backup_cb, pattern=r"^" + IMPORT_CB 
 app.add_handler(CallbackQueryHandler(backup_alert_cb, pattern=r"^" + BKALERT_CB + ":"), group=-1)
 app.add_handler(CommandHandler("reset_analytics",   reset_analytics_cmd))
 app.add_handler(CommandHandler("backup_now",     backup_now_cmd))
-app.add_handler(CommandHandler("template",       template_cmd))
 app.add_handler(CommandHandler("welcomegif",     welcomegif_cmd))
 app.add_handler(MessageHandler(_WelcomeGifFilter() & filters.ANIMATION, welcomegif_receive), group=-1)
-app.add_handler(MessageHandler(_TemplateFilter() & filters.Document.PDF, template_doc), group=-1)
-app.add_handler(CallbackQueryHandler(template_year_cb, pattern=r"^tpl:"), group=-1)
 app.add_handler(MessageHandler(_PdfFilesFilter() & (filters.PHOTO | filters.Document.PDF | filters.Document.IMAGE), pdf_own_files), group=-1)
 if PDF_BOT_USERNAME:   # group -20: ahead of the ban/onboarding/nickname gates, which would reject a bot
     app.add_handler(MessageHandler(filters.User(username=PDF_BOT_USERNAME) & filters.ChatType.PRIVATE, pdf_from_bot), group=-20)
