@@ -8,6 +8,7 @@ import time
 import sys
 import copy
 import asyncio
+from html.parser import HTMLParser
 import functools
 import html
 import unicodedata
@@ -209,7 +210,7 @@ _RSS_MARKS: list = [("Python + stdlib", _rss_mb())]   # (stage, RSS MB) — show
 def _mark_rss(label: str) -> None:
     _RSS_MARKS.append((label, _rss_mb()))
 
-from telegram import Update, ReactionTypeEmoji, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputFile, MessageEntity
+from telegram import Update, ReactionTypeEmoji, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputFile, MessageEntity, ForceReply
 from telegram.error import Forbidden, BadRequest, TimedOut, NetworkError, RetryAfter
 from telegram.ext import (
     BaseUpdateProcessor,
@@ -2533,6 +2534,7 @@ def _blank_settings_entry() -> dict:
                                  # questions instead — see get_mix_written_enabled.
         "achievement_notifs": True,
         "spaced_repetition": True,   # see get_spaced_repetition_enabled below
+        "event_anon": False,   # Anonymous in Events: live group event polls arrive in DM
         "question_timer": 0,   # seconds a live quiz poll stays open before
                                 # auto-closing; 0 = off. Cycles 0 -> 60 -> 30 -> 0.
         "year_class": None,    # "y1"/"y2"/"y3" (MFM) or "n1"/"n2"/"n3" (MNU) — see YEAR_CLASS_NUMBER above
@@ -2802,6 +2804,9 @@ def get_achievement_notifs_enabled(user_id: int) -> bool:
 
 def get_spaced_repetition_enabled(user_id: int) -> bool:
     return _get_bool_setting(user_id, "spaced_repetition")
+
+def get_event_anon_enabled(user_id: int) -> bool:
+    return bool(SETTINGS.get(str(user_id), {}).get("event_anon", False))
 
 def get_daily_notifs_enabled(user_id: int) -> bool:
     """Whether this user should still get the 2pm 💥Daily Quiz💥 push —
@@ -10095,19 +10100,21 @@ def settings_menu_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
         spaced_rep  = get_spaced_repetition_enabled(user_id)
         timer       = get_question_timer_seconds(user_id)
         timer_tag   = "🔴 Off" if timer == 0 else f"🟢 {timer}s"
+        event_anon  = get_event_anon_enabled(user_id)
         return InlineKeyboardMarkup([
             [InlineKeyboardButton(f"⏭️ Auto-Next: {_tag(auto_next)}", callback_data="toggle_auto_next")],
             [InlineKeyboardButton(f"🔀 Randomize: {_tag(randomize)}", callback_data="toggle_randomize")],
             [InlineKeyboardButton(f"🔀 Mix Written: {_tag(mix_written)}", callback_data="toggle_mix_written")],
             [InlineKeyboardButton(f"🔁 Spaced Repetition: {_tag(spaced_rep)}", callback_data="toggle_spaced_repetition")],
             [InlineKeyboardButton(f"⏱️ Question Timer: {timer_tag}", callback_data="toggle_question_timer")],
+            [InlineKeyboardButton(f"🕶️ Anonymous in Events: {_tag(event_anon)}", callback_data="toggle_event_anon")],
             back_row, home_row,
         ])
 
     # page 0 — the hub
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⚙️ General", callback_data="settings_page:2")],
-        [InlineKeyboardButton("❓ Questions", callback_data="settings_page:1")],
+        [InlineKeyboardButton("❓ Quiz polls", callback_data="settings_page:1")],
         [InlineKeyboardButton("🔔 Notifications", callback_data="settings_page:3")],
         [InlineKeyboardButton("✨ Extras", callback_data="settings_page:4")],
         home_row,
@@ -14095,6 +14102,9 @@ def _event_group_board_text(ev: dict) -> str:
     lines += ["", f"👥 {len(ranked)} شاركوا"]
     return "\n".join(lines)
 
+def _event_board_markup(eid: str):
+    return InlineKeyboardMarkup([_event_pdf_row(eid)]) if PDF_BOT_USERNAME else None
+
 def _event_group_record(pa) -> bool:
     """A vote on a group-event poll. True = it was one of ours (the poll-answer gate then stops: no DM nudge to
     people who never opened the bot, and no session code ever sees it). The first vote per question counts."""
@@ -14104,7 +14114,9 @@ def _event_group_record(pa) -> bool:
     ev = EVENTS.get(info["eid"])
     g = (ev or {}).get("group")
     cur = (g or {}).get("cur")
-    if not g or g.get("status") != "running" or not cur or cur.get("poll_id") != pa.poll_id:
+    dm = (cur.get("dm") or {}).get(pa.poll_id) if cur else None
+    if (not g or g.get("status") != "running" or not cur or cur.get("qid") != info["qid"]
+            or (cur.get("poll_id") != pa.poll_id and not dm)):
         return True
     opts = list(pa.option_ids or [])
     if not opts:
@@ -14116,7 +14128,8 @@ def _event_group_record(pa) -> bool:
     a["name"] = get_nickname(uid) if reg else (pa.user.full_name or pa.user.first_name or "?")
     key = str(cur["qid"])
     if key not in a["ans"]:
-        elapsed = max(0.0, min(time.time() - float(cur.get("sent_at") or time.time()), max(0.0, float(cur.get("ends_at") or 0) - float(cur.get("sent_at") or 0)) or 9999))
+        sent = float((dm[2] if dm else cur.get("sent_at")) or time.time())   # DM players are timed from their own copy
+        elapsed = max(0.0, min(time.time() - sent, max(0.0, float(cur.get("ends_at") or 0) - sent) or 9999))
         a["ans"][key] = [opts[0], round(elapsed, 2)]
     return True
 
@@ -14132,8 +14145,95 @@ def _event_group_ready_text(ev: dict) -> str:
     desc = ev.get("description") or f"<b>{html.escape(ev['name'])}</b>"   # description is stored as Telegram-HTML
     return f"{desc}\n\n{quizzy_block(QUIZZY_READY_ART, 'ARE YOU READY?!')}"
 
-def _event_group_ready_markup(eid: str, n: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[_event_green_button(f"LET'S GO ({n})", f"evgrd:{eid}")]])
+EVENTS_CHANNEL_URL = "https://t.me/TheQuizicianEvents"
+EVENTS_CHANNEL_BUTTON = "شاركنا من هنا ❤️‍🔥❤️‍🔥"
+
+def _event_group_ready_markup(eid: str, n: int, go: bool = True) -> InlineKeyboardMarkup:
+    """Ordinary keyboard under the message: only used if Telegram refuses the rich message."""
+    rows = [[_event_green_button(f"LET'S GO ({n})", f"evgrd:{eid}")]] if go else []
+    rows.append([InlineKeyboardButton(EVENTS_CHANNEL_BUTTON, url=EVENTS_CHANNEL_URL, api_kwargs={"style": "primary"})])
+    return InlineKeyboardMarkup(rows)
+
+class _RichTextBlocks(HTMLParser):
+    """Telegram-HTML -> rich message blocks (keeps the admin's formatting, line breaks and the ASCII art)."""
+    _INLINE = {"b": "bold", "strong": "bold", "i": "italic", "em": "italic", "u": "underline", "ins": "underline",
+               "s": "strikethrough", "strike": "strikethrough", "del": "strikethrough", "code": "code",
+               "tg-spoiler": "spoiler", "span": "spoiler", "a": "url", "tg-emoji": "custom_emoji"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks, self.parts, self.stack = [], [], []
+
+    def _out(self) -> list:
+        return self.stack[-1][2] if self.stack else self.parts
+
+    def flush(self):
+        if any(not isinstance(p, str) or p.strip() for p in self.parts):
+            self.blocks.append({"type": "paragraph", "text": list(self.parts)})
+        self.parts.clear()
+
+    def handle_data(self, data):
+        self._out().append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("blockquote", "pre"):
+            self.flush()
+        elif tag in self._INLINE:
+            self.stack.append((tag, dict(attrs), []))
+
+    def handle_endtag(self, tag):
+        if tag == "blockquote":
+            inner, self.parts = list(self.parts), []
+            if inner:
+                self.blocks.append({"type": "blockquote", "blocks": [{"type": "paragraph", "text": inner}]})
+        elif tag == "pre":
+            text, self.parts = "".join(p if isinstance(p, str) else str(p.get("text", "")) for p in self.parts), []
+            if text:
+                self.blocks.append({"type": "pre", "text": text})
+        elif self.stack and self.stack[-1][0] == tag:
+            _, attrs, inner = self.stack.pop()
+            node = {"type": self._INLINE[tag], "text": inner}
+            if tag == "a":
+                node["url"] = attrs.get("href") or ""
+            elif tag == "tg-emoji":
+                node = {"type": "custom_emoji", "custom_emoji_id": attrs.get("emoji-id"),
+                        "alternative_text": "".join(p for p in inner if isinstance(p, str))}
+            self._out().append(node)
+
+def _event_ready_blocks(ev: dict, eid: str, n: int, go: bool = True) -> list:
+    parser = _RichTextBlocks()
+    parser.feed(_event_group_ready_text(ev))
+    parser.close()
+    parser.flush()
+    buttons = []
+    if go:
+        buttons.append({"text": _wide(f"LET'S GO ({n})"), "style": "success", "callback_data": f"evgrd:{eid}"})
+    buttons.append({"text": _wide(EVENTS_CHANNEL_BUTTON), "style": "primary", "url": EVENTS_CHANNEL_URL})
+    return parser.blocks + [{"type": "buttons", "buttons": [b], "align": "center"} for b in buttons]
+
+async def _event_ready_send(context, eid: str, ev: dict) -> tuple:
+    """Posts ARE YOU READY. Returns (message id, sent as rich message?)."""
+    chat = ev["group"]["chat_id"]
+    try:
+        res = await _tg_rich_api(context.bot, "sendRichMessage", {
+            "chat_id": chat, "rich_message": {"blocks": _event_ready_blocks(ev, eid, 0)}})
+        return res["message_id"], True
+    except Exception as e:
+        print(f"GROUP EVENT: rich ready message refused, using the ordinary one: {e}")
+    m = await context.bot.send_message(chat_id=chat, text=_event_group_ready_text(ev), parse_mode=ParseMode.HTML,
+                                       reply_markup=_event_group_ready_markup(eid, 0))
+    return m.message_id, False
+
+async def _event_ready_edit(context, eid: str, ev: dict, r: dict, go: bool = True) -> None:
+    """Redraws the buttons of the ARE YOU READY message (new count, or LET'S GO removed)."""
+    chat, n = ev["group"]["chat_id"], len(r.get("uids") or [])
+    if r.get("rich"):
+        await _tg_rich_api(context.bot, "editMessageText", {
+            "chat_id": chat, "message_id": r.get("msg_id"),
+            "rich_message": {"blocks": _event_ready_blocks(ev, eid, n, go)}})
+    else:
+        await context.bot.edit_message_reply_markup(chat_id=chat, message_id=r.get("msg_id"),
+                                                    reply_markup=_event_group_ready_markup(eid, n, go))
 
 # What LET'S GO says (a toast, only the tapper sees it) on that person's 1st, 2nd, … 8th tap; after that: silence.
 EVENT_GROUP_READY_TOASTS = [
@@ -14161,6 +14261,15 @@ async def _event_group_ready_cb(update: Update, context: ContextTypes.DEFAULT_TY
     if uid not in r["uids"]:
         r["uids"].append(uid)   # the first tap counts; later taps never change N
         r["dirty"] = True
+    anon = g.setdefault("anon", [])
+    if get_event_anon_enabled(uid):
+        if get_year_class(uid) != ev.get("year"):   # counted in N, but no DM polls
+            await q.answer("الأيفينت ده مش لدفعتك 🌚")
+            raise ApplicationHandlerStop
+        if uid not in anon:
+            anon.append(uid)
+    elif uid in anon:   # switched the option off and tapped again
+        anon.remove(uid)
     clicks = r.setdefault("clicks", {})
     k = min(int(clicks.get(str(uid), 0)) + 1, len(EVENT_GROUP_READY_TOASTS) + 1)
     clicks[str(uid)] = k
@@ -14175,10 +14284,10 @@ async def _event_group_ready_step(context, eid: str, ev: dict, now: float) -> No
     if r.get("dirty") and now - float(r.get("edited_at") or 0) >= EVENT_GROUP_READY_EDIT_SECONDS:
         r["dirty"], r["edited_at"] = False, now
         try:
-            await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r.get("msg_id"),
-                                                        reply_markup=_event_group_ready_markup(eid, len(r.get("uids") or [])))
+            await _event_ready_edit(context, eid, ev, r)
         except Exception as e:
             if "not modified" not in str(e).lower():
+                r["dirty"] = True   # try again on a later tick
                 print(f"GROUP EVENT: counter edit failed: {e}")
 
 async def _event_group_confirm(context, eid: str, ev: dict) -> tuple:
@@ -14189,8 +14298,7 @@ async def _event_group_confirm(context, eid: str, ev: dict) -> tuple:
     r = g.get("ready") or {}
     n = len(r.get("uids") or [])
     try:   # the ready message keeps its final count; later taps get "already started"
-        await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r.get("msg_id"),
-                                                    reply_markup=_event_group_ready_markup(eid, n))
+        await _event_ready_edit(context, eid, ev, r)
     except Exception:
         pass
     try:
@@ -14258,16 +14366,16 @@ async def _event_group_start(context, eid: str, ev: dict) -> tuple:
     await _event_group_unmute_all(context, ev)   # anyone still muted from an earlier run
     g.update({"w_i": 0, "wcur": None, "muted": [], "wrecs": {}, "w_seen": 0, "wboards": {}})
     g.update({"status": "running", "phase": "ready", "idx": 0, "cur": None, "answers": {}, "total": len(ev["questions"]) + _event_written_count(ev),
-              "next_at": 0, "start_at": None, "fails": 0, "last_case_group": None, "cd": None, "board_msg_id": None})
+              "next_at": 0, "start_at": None, "fails": 0, "last_case_group": None, "cd": None, "board_msg_id": None,
+              "anon": []})
     ev["bonus"] = 0   # a fresh run starts without the previous run's bonus points
     try:
-        m = await context.bot.send_message(chat_id=g["chat_id"], text=_event_group_ready_text(ev), parse_mode=ParseMode.HTML,
-                                           reply_markup=_event_group_ready_markup(eid, 0))
+        ready_id, ready_rich = await _event_ready_send(context, eid, ev)
     except Exception as e:
         g["status"], g["phase"] = "stopped", None
         await _event_persist_safe(context)
         return False, f"معرفتش أبعت للجروب (البوت لازم يكون موجود وعنده صلاحية الإرسال): {e}"
-    g["ready"] = {"msg_id": m.message_id, "uids": [], "dirty": False, "edited_at": 0}
+    g["ready"] = {"msg_id": ready_id, "rich": ready_rich, "uids": [], "dirty": False, "edited_at": 0}
     await _event_persist_safe(context)
     await admin_log(context, "👥 Group event started", f"{html.escape(ev['name'])} → {html.escape(g.get('label') or '')}", ev.get("created_by") or 0)
     return True, "اتبدأ"
@@ -14281,14 +14389,21 @@ async def _event_group_stop(context, ev: dict, note: str = "⏹ الـ Event ا�
             await context.bot.stop_poll(chat_id=g["chat_id"], message_id=cur["msg_id"])
         except Exception:
             pass
-    g["cur"] = None
+    g["cur"] = None   # first, so pending DM deliveries stop
+    for pid, (uid, mid, _) in list(((cur or {}).get("dm") or {}).items()):
+        GROUP_EVENT_POLLS.pop(pid, None)
+        try:
+            await context.bot.stop_poll(chat_id=uid, message_id=mid)
+        except Exception:
+            pass
     g["wcur"] = None
     g["status"] = "stopped"
     await _event_group_unmute_all(context, ev)
     r = g.get("ready")
     if g.get("phase") == "ready" and r:
         try:
-            await context.bot.edit_message_reply_markup(chat_id=g["chat_id"], message_id=r["msg_id"], reply_markup=None)
+            eid = next(k for k, e in EVENTS.items() if e is ev)
+            await _event_ready_edit(context, eid, ev, r, go=False)
         except Exception:
             pass
     g["phase"], g["ready"], g["cd"] = None, None, None
@@ -14313,7 +14428,8 @@ async def _event_group_finish(context, eid: str, ev: dict) -> None:
             if prev is None or (new["correct"], -new["duration"]) > (prev.get("correct", 0), -(prev.get("duration") or 0.0)):
                 ev["results"][str(r["user_id"])] = new
     try:
-        _bm = await context.bot.send_message(chat_id=g["chat_id"], text=_event_group_board_text(ev), parse_mode=ParseMode.HTML)
+        _bm = await context.bot.send_message(chat_id=g["chat_id"], text=_event_group_board_text(ev), parse_mode=ParseMode.HTML,
+                                             reply_markup=_event_board_markup(eid))
         g["board_msg_id"] = _bm.message_id   # so ➕ +1 للكل can edit it later
     except Exception as e:
         print(f"GROUP EVENT: couldn't post the leaderboard ({eid}): {e}")
@@ -14603,7 +14719,7 @@ async def _event_wq_apply(context, eid: str, ev: dict, key: str, edit_dm: bool =
     rec = (g.get("wrecs") or {}).get(key)
     if not rec or rec.get("ok") is None:
         return
-    _wq_spawn(_wq_react(context, g["chat_id"], rec))
+    _wq_spawn(_wq_react(context, rec.get("chat") or g["chat_id"], rec))
     _wq_buttons_request(context, eid, rec["img"])
     _wq_board_request(context, eid, rec["img"])
     if g.get("status") == "done":
@@ -14673,6 +14789,69 @@ async def _event_group_send_written(context, eid: str, ev: dict, w: dict) -> Non
     await _event_persist_safe(context)
     if ev.get("created_by"):
         _wq_board_request(context, eid, msg.message_id)
+    if g.get("anon"):
+        task = asyncio.create_task(_event_group_dm_written(context, eid, ev, g["wcur"], w.get("image"), caption))
+        _EVENT_DM_TASKS.add(task)
+        task.add_done_callback(_EVENT_DM_TASKS.discard)
+
+EVENT_DM_WRITTEN: dict = {}   # (uid, message id of a DM copy) -> event id
+
+async def _event_group_dm_written(context, eid: str, ev: dict, wc: dict, img: dict | None, caption: str) -> None:
+    """The written question on screen in the group, copied to every Anonymous-in-Events player."""
+    g = ev["group"]
+    text = (caption + "\n\n" if caption else "") + "✍️ رد على الرسالة دي بإجابتك."
+    slots = asyncio.Semaphore(20)
+
+    async def _one(uid):
+        async with slots:
+            for _ in (1, 2):
+                if g.get("wcur") is not wc:
+                    return
+                try:
+                    if img and img.get("file_id"):
+                        msg = await context.bot.send_photo(chat_id=uid, photo=img["file_id"], caption=text[:1024],
+                                                           has_spoiler=bool(img.get("spoiler")), reply_markup=ForceReply())
+                    else:
+                        msg = await context.bot.send_message(chat_id=uid, text=text, reply_markup=ForceReply())
+                except RetryAfter as e:
+                    ra = getattr(e, "retry_after", 3)
+                    await asyncio.sleep(ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra))
+                    continue
+                except Forbidden:
+                    if uid in (g.get("anon") or []):
+                        g["anon"].remove(uid)
+                    return
+                except Exception as e:
+                    print(f"GROUP EVENT ({eid}): DM written question to {uid} failed: {e}")
+                    return
+                wc.setdefault("dm", {})[str(uid)] = [msg.message_id, time.time()]
+                EVENT_DM_WRITTEN[(uid, msg.message_id)] = eid
+                return
+
+    await asyncio.gather(*(_one(u) for u in list(g.get("anon") or [])), return_exceptions=True)
+    await _event_persist_safe(context)
+
+async def event_dm_written_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """An Anonymous-in-Events player replies, in DM, to their copy of a written question."""
+    msg = update.effective_message
+    if not msg or not msg.text or not msg.reply_to_message or not msg.from_user:
+        return
+    uid, rid = msg.from_user.id, msg.reply_to_message.message_id
+    eid = EVENT_DM_WRITTEN.get((uid, rid))
+    if eid is None:   # after a restart the map is empty: look at the question on screen
+        eid = next((k for k, e in EVENTS.items() if isinstance(e, dict)
+                    and (((e.get("group") or {}).get("wcur") or {}).get("dm") or {}).get(str(uid), [None])[0] == rid), None)
+    if eid is None or is_banned(uid):
+        return   # not one of ours
+    ev = EVENTS.get(eid) or {}
+    g = ev.get("group") or {}
+    wc = g.get("wcur")
+    copy = ((wc or {}).get("dm") or {}).get(str(uid))
+    if g.get("status") != "running" or not copy or copy[0] != rid:
+        await msg.reply_text("⏰ السؤال ده اتقفل.")
+        raise ApplicationHandlerStop
+    await _event_wq_take(context, eid, ev, msg, wc["msg_id"], float(copy[1]), dm=True)
+    raise ApplicationHandlerStop
 
 async def event_group_written_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """A player replies, in the group, to the written question currently on screen. Only their first reply counts."""
@@ -14687,6 +14866,10 @@ async def event_group_written_reply(update: Update, context: ContextTypes.DEFAUL
     if not hit:
         return
     eid, ev = hit
+    await _event_wq_take(context, eid, ev, msg, rid, float(ev["group"]["wcur"]["sent_at"]))
+
+async def _event_wq_take(context, eid: str, ev: dict, msg, rid: int, sent_at: float, dm: bool = False) -> None:
+    """Records one written answer (from the group or from a DM copy). rid = the question's message in the group."""
     g = ev["group"]
     uid = msg.from_user.id
     got_at = time.time()
@@ -14702,7 +14885,9 @@ async def event_group_written_reply(update: Update, context: ContextTypes.DEFAUL
         auto = _event_written_match(wc["w"], msg.text) if content else None   # None = the creator decides
         rec = {"uid": uid, "name": _event_wq_player_name(msg.from_user), "tg": (msg.from_user.full_name or "?"),
                "reg": has_nickname(uid), "ok": auto, "img": rid, "reply": msg.message_id, "text": msg.text[:300],
-               "secs": round(max(0.0, got_at - float(wc["sent_at"])), 3), "n": wc["n"], "ans": content}
+               "secs": round(max(0.0, got_at - sent_at), 3), "n": wc["n"], "ans": content}
+        if dm:
+            rec["chat"] = uid   # the ❤️ / 😢 reaction goes on their DM reply
         g["wrecs"][key] = rec
         if auto is not None:
             await _event_wq_apply(context, eid, ev, key)
@@ -14766,6 +14951,58 @@ async def event_group_written_noop(update: Update, context: ContextTypes.DEFAULT
     except Exception:
         pass
 
+_EVENT_DM_TASKS: set = set()   # strong refs to the background DM deliveries
+
+async def _event_group_dm_one(context, eid: str, ev: dict, cur: dict, q: dict, case_needed: bool,
+                              kwargs: dict, uid: int) -> None:
+    """One Anonymous-in-Events player's copy of the question on screen in the group."""
+    g = ev["group"]
+    for attempt in (1, 2):
+        if g.get("cur") is not cur:   # that question is already over
+            return
+        try:
+            if case_needed and attempt == 1:
+                await _send_case_study(context, uid, q["case"], q.get("case_entities"))
+            left = max(5, int(cur["ends_at"] - time.time()))
+            dm_kwargs = dict(kwargs, chat_id=uid, open_period=left)
+            img = q.get("image")
+            if img and img.get("file_id"):
+                try:
+                    msg = await context.bot.send_poll(**dm_kwargs, media=InputMediaPhoto(img["file_id"]))
+                except BadRequest:
+                    await context.bot.send_photo(chat_id=uid, photo=img["file_id"], has_spoiler=bool(img.get("spoiler")))
+                    msg = await context.bot.send_poll(**dm_kwargs)
+            else:
+                msg = await context.bot.send_poll(**dm_kwargs)
+        except RetryAfter as e:
+            ra = getattr(e, "retry_after", 3)
+            await asyncio.sleep(ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra))
+            continue
+        except Forbidden:   # blocked the bot
+            if uid in (g.get("anon") or []):
+                g["anon"].remove(uid)
+            return
+        except Exception as e:
+            print(f"GROUP EVENT ({eid}): DM poll to {uid} failed: {e}")
+            return
+        if g.get("cur") is not cur:   # closed or stopped while sending
+            try:
+                await context.bot.stop_poll(chat_id=uid, message_id=msg.message_id)
+            except Exception:
+                pass
+            return
+        cur.setdefault("dm", {})[msg.poll.id] = [uid, msg.message_id, time.time()]
+        GROUP_EVENT_POLLS[msg.poll.id] = {"eid": eid, "qid": cur["qid"]}
+        return
+
+async def _event_group_dm_all(context, eid: str, ev: dict, cur: dict, q: dict, case_needed: bool, kwargs: dict) -> None:
+    slots = asyncio.Semaphore(20)   # stays under Telegram's overall send limit
+    async def _one(uid):
+        async with slots:
+            await _event_group_dm_one(context, eid, ev, cur, q, case_needed, kwargs, uid)
+    await asyncio.gather(*(_one(u) for u in list(ev["group"].get("anon") or [])), return_exceptions=True)
+    await _event_persist_safe(context)
+
 async def _event_group_send_question(context, eid: str, ev: dict, idx: int) -> None:
     g = ev["group"]
     q = ev["questions"][idx]
@@ -14773,7 +15010,8 @@ async def _event_group_send_question(context, eid: str, ev: dict, idx: int) -> N
     n, total = idx + 1, int(g.get("total") or len(ev["questions"]))
     try:
         _ck = _case_dedupe_key(q.get("case_group"), q.get("case"))
-        if q.get("case") and not (_ck is not None and g.get("last_case_group") == _ck):
+        case_needed = bool(q.get("case")) and not (_ck is not None and g.get("last_case_group") == _ck)
+        if case_needed:
             await _send_case_study(context, chat, q["case"], q.get("case_entities"))
         g["last_case_group"] = _ck
         kwargs = dict(chat_id=chat, question=_numbered_question(q["question"], n), options=list(q["options"]),
@@ -14806,6 +15044,10 @@ async def _event_group_send_question(context, eid: str, ev: dict, idx: int) -> N
                 "sent_at": now, "ends_at": now + _event_q_seconds(ev, q)}
     GROUP_EVENT_POLLS[msg.poll.id] = {"eid": eid, "qid": q["id"]}
     await _event_persist_safe(context)
+    if g.get("anon"):   # in the background, so the group's pace never waits for the DMs
+        task = asyncio.create_task(_event_group_dm_all(context, eid, ev, g["cur"], q, case_needed, kwargs))
+        _EVENT_DM_TASKS.add(task)
+        task.add_done_callback(_EVENT_DM_TASKS.discard)
 
 async def _event_group_step(context, eid: str, ev: dict, now: float) -> None:
     g = ev["group"]
@@ -14830,9 +15072,13 @@ async def _event_group_step(context, eid: str, ev: dict, now: float) -> None:
     cur = g.get("cur")
     if cur:
         GROUP_EVENT_POLLS.setdefault(cur["poll_id"], {"eid": eid, "qid": cur["qid"]})   # rebuilt after a restart
+        for pid in (cur.get("dm") or {}):
+            GROUP_EVENT_POLLS.setdefault(pid, {"eid": eid, "qid": cur["qid"]})
         if now < float(cur["ends_at"]):
             return
         GROUP_EVENT_POLLS.pop(cur["poll_id"], None)   # the poll closed itself (open_period)
+        for pid in (cur.get("dm") or {}):
+            GROUP_EVENT_POLLS.pop(pid, None)
         # the next question goes out EVENT_GROUP_GAP_SECONDS after this one CLOSED (not after the tick noticed)
         g["cur"], g["idx"], g["next_at"] = None, int(cur["idx"]) + 1, float(cur["ends_at"]) + EVENT_GROUP_GAP_SECONDS
         g["w_i"] = 0
@@ -15844,6 +16090,8 @@ async def _event_finish_inner(context, user_id: int, s: dict, ev: dict) -> None:
     buttons = [] if (custom or not s.get("total")) else [[InlineKeyboardButton("🏆 Leaderboard", callback_data=f"evtu_lb:{s['eid']}")]]
     if custom and _custom_retake_stash(user_id, s, ev):   # 🔁 only when there's something to retake
         buttons.append([InlineKeyboardButton("🔁 Retake mistakes", callback_data=CUSTOM_RETAKE_CB)])
+    if not custom and PDF_BOT_USERNAME and _event_pdf_allowed(ev, user_id):
+        buttons.append(_event_pdf_row(s["eid"]))
     buttons.append([InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")])
     try:
         await context.bot.send_message(
@@ -15886,7 +16134,7 @@ async def _event_reveal(context, eid: str, ev: dict) -> int:
                 chat_id=uid, parse_mode=ParseMode.HTML,
                 text=(f"🎉 <b>Congratulations!!</b>\nyou came <b>#{pos}</b> من {len(ranked)}\n\n"
                       + _event_stats_text(ev["name"], r["correct"], r.get("answered", r["total"]), r["total"], r["duration"])),
-                reply_markup=InlineKeyboardMarkup([rows]),
+                reply_markup=InlineKeyboardMarkup([rows] + ([_event_pdf_row(eid)] if PDF_BOT_USERNAME else [])),
             )
             sent += 1
             if len(ranked) <= LB_ANIM_REVEAL_MAX:
@@ -15939,7 +16187,8 @@ def _event_preview_view(eid: str, user_id: int, token: str | None = None):
     lb_row = [InlineKeyboardButton("🏆 Leaderboard", callback_data=f"evtu_lb:{eid}")]
     if ev.get("ended"):
         text = f"<b>{html.escape(ev['name'])}</b>\n\n🏁 الـ Event ده خلص."
-        return text, InlineKeyboardMarkup([lb_row, [InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")]])
+        pdf = [_event_pdf_row(eid)] if PDF_BOT_USERNAME and _event_pdf_allowed(ev, user_id) else []
+        return text, InlineKeyboardMarkup([lb_row] + pdf + [[InlineKeyboardButton("🏠 Back to Home", callback_data="back_home")]])
     if not ev.get("live") or not _event_has_items(ev):
         return unavailable
     lines = [
@@ -15970,6 +16219,7 @@ def _event_preview_view(eid: str, user_id: int, token: str | None = None):
     buttons = [] if (used or locked) else [[InlineKeyboardButton("▶️ ابدأ", callback_data=f"evtu_go:{eid}")]]
     buttons += [
         lb_row,
+        *([_event_pdf_row(eid)] if PDF_BOT_USERNAME and _event_pdf_allowed(ev, user_id) else []),
         [InlineKeyboardButton("❌ إلغاء", callback_data="back_home")],
         [InlineKeyboardButton("🔗 لينك سريع", callback_data=f"evtu_link:{eid}")],
     ]
@@ -16950,16 +17200,18 @@ async def _event_group_refresh_board(context, ev: dict) -> bool:
         return False
     text = _event_group_board_text(ev)
     mid = g.get("board_msg_id")
+    eid = next((k for k, e in EVENTS.items() if e is ev), None)
+    markup = _event_board_markup(eid) if eid else None
     if mid:
         try:
-            await context.bot.edit_message_text(chat_id=g["chat_id"], message_id=mid, text=text, parse_mode=ParseMode.HTML)
+            await context.bot.edit_message_text(chat_id=g["chat_id"], message_id=mid, text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return True
         except Exception as e:
             if "not modified" in str(e).lower():
                 return True
             print(f"GROUP EVENT: couldn't edit the posted board, sending a new one: {e}")
     try:
-        m = await context.bot.send_message(chat_id=g["chat_id"], text=text, parse_mode=ParseMode.HTML)
+        m = await context.bot.send_message(chat_id=g["chat_id"], text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
         g["board_msg_id"] = m.message_id
         return True
     except Exception as e:
@@ -17148,6 +17400,8 @@ def _event_menu_view(eid: str, ev: dict):
         rows = [
             [InlineKeyboardButton("🏆 Leaderboard", callback_data=f"evta_lb:{eid}"),
              InlineKeyboardButton("🧹 Manage board", callback_data=f"evta_lbm:{eid}:0")],
+            *([[InlineKeyboardButton("👁 Preview", callback_data=f"evta_pv:{eid}")]] if _event_has_items(ev) else []),
+            *([_event_pdf_row(eid)] if PDF_BOT_USERNAME and _event_has_items(ev) else []),
             [InlineKeyboardButton("🗑 مسح نهائي", callback_data=f"evta_purge:{eid}")],
             [InlineKeyboardButton("🔙 رجوع للـ Events", callback_data="evta_el")],
         ]
@@ -17186,6 +17440,10 @@ def _event_menu_view(eid: str, ev: dict):
         rows.append([InlineKeyboardButton("🔁 خليه " + ("🏁 في الآخر" if _other == "end" else "⚡ أول بأول"),
                                           callback_data=f"evta_cvm:{eid}:{_other}")])
         rows.append([InlineKeyboardButton("↩️ رجّعه Event جروب", callback_data=f"evta_uv:{eid}")])
+    if _event_has_items(ev):
+        rows.append([InlineKeyboardButton("👁 Preview", callback_data=f"evta_pv:{eid}")])
+    if PDF_BOT_USERNAME and _event_has_items(ev):
+        rows.append(_event_pdf_row(eid))
     rows.append([InlineKeyboardButton("🔙 رجوع للأسئلة", callback_data=f"evta_ev:{eid}")])
     text = (
         f"<b>{html.escape(ev['name'])}</b>\n"
@@ -17271,6 +17529,8 @@ def _event_list_view(uid: int, eid: str, ev: dict, page: int, mode: str):
                      InlineKeyboardButton("🔀 Questions", callback_data=f"evta_shuf:{eid}")])
         if ev.get("questions"):
             rows.append([InlineKeyboardButton("🔀 Shuffle answers", callback_data=f"evta_sha:{eid}")])
+        if _event_has_items(ev):
+            rows.append([InlineKeyboardButton("👁 Preview", callback_data=f"evta_pv:{eid}")])
         rows.append([InlineKeyboardButton("⚙️ Event settings", callback_data=f"evta_em:{eid}")])
         if not ev.get("live") and _event_has_items(ev):
             rows.append([InlineKeyboardButton("🚀 Publish", callback_data=f"evta_pubd:{eid}")])
@@ -17360,6 +17620,65 @@ def _event_root_view(uid: int):
     )] for eid, ev in found]
     return "✏️ <b>Edit Event — اختار الـ Event:</b>", InlineKeyboardMarkup(rows)
 
+_EVENT_PREVIEWING: set = set()   # admins whose preview is being sent right now
+
+async def _event_send_preview(context, uid: int, ev: dict) -> None:
+    """Every question of the event, in run order, to the admin's DM. Nothing here is counted anywhere."""
+    items = _event_items(ev)
+    last_case, failed = None, 0
+    try:
+        await context.bot.send_message(uid, f"👁 <b>Preview — {html.escape(ev['name'])}</b> ({len(items)})", parse_mode=ParseMode.HTML)
+        for number, (kind, o) in enumerate(items, 1):
+            for attempt in (1, 2, 3):
+                try:
+                    img = o.get("image") or {}
+                    if kind == "w":
+                        title = "" if o.get("untitled") else (o.get("title") or "").strip()
+                        content = (o.get("content") or "").strip()
+                        if title and title in content:
+                            title = ""
+                        text = f"✍️ {number}. {html.escape(title[:300])}"
+                        if content:
+                            text += f"\n🔑 <tg-spoiler>{html.escape(content[:600])}</tg-spoiler>"
+                        if img.get("file_id"):
+                            await context.bot.send_photo(uid, photo=img["file_id"], caption=text, parse_mode=ParseMode.HTML,
+                                                         has_spoiler=bool(img.get("spoiler")))
+                        else:
+                            await context.bot.send_message(uid, text, parse_mode=ParseMode.HTML)
+                    else:
+                        key = _case_dedupe_key(o.get("case_group"), o.get("case"))
+                        if o.get("case") and not (key is not None and key == last_case):
+                            await _send_case_study(context, uid, o["case"], o.get("case_entities"))
+                        last_case = key
+                        kwargs = dict(chat_id=uid, question=_numbered_question(o["question"], number),
+                                      options=list(o["options"]), type="quiz", correct_option_id=o["correct"],
+                                      explanation=(o.get("explanation") or None))
+                        _with_poll_description(kwargs, o.get("description"))
+                        if img.get("file_id"):
+                            try:
+                                await context.bot.send_poll(**kwargs, media=InputMediaPhoto(img["file_id"]))
+                            except BadRequest:
+                                await context.bot.send_photo(uid, photo=img["file_id"], has_spoiler=bool(img.get("spoiler")))
+                                await context.bot.send_poll(**kwargs)
+                        else:
+                            await context.bot.send_poll(**kwargs)
+                    break
+                except RetryAfter as e:
+                    ra = getattr(e, "retry_after", 3)
+                    await asyncio.sleep(ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra))
+                    if attempt == 3:
+                        failed += 1
+                except Exception as e:
+                    print(f"EVENT PREVIEW: item {number} failed: {e}")
+                    failed += 1
+                    break
+            await asyncio.sleep(0.5)
+        await context.bot.send_message(uid, "✅ ده كل الأسئلة." if not failed else f"⚠️ خلص، بس {failed} سؤال ماتبعتش.")
+    except Exception as e:
+        print(f"EVENT PREVIEW ERROR ({uid}): {e}")
+    finally:
+        _EVENT_PREVIEWING.discard(uid)
+
 async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, query) -> bool:
     """Handles the /edit_event callbacks; returns False if `data` isn't one."""
     uid, data = query.from_user.id, query.data
@@ -17370,7 +17689,7 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         "evta_qd", "evta_qdok", "evta_ins", "evta_add", "evta_ren", "evta_dsc", "evta_srch", "evta_pubd",
         "evta_lb", "evta_purge", "evta_purgeok",
         "evta_lbm", "evta_lbd", "evta_lbdok", "evta_lba", "evta_lve", "evta_rvl", "evta_rvt",
-        "evta_gst", "evta_gsp", "evta_gsc", "evta_gcf",
+        "evta_gst", "evta_gsp", "evta_gsc", "evta_gcf", "evta_pv",
         "evta_em", "evta_ws", "evta_wa", "evta_wt", "evta_wr", "evta_wimg", "evta_wd", "evta_wdok", "evta_free", "evta_bon", "evta_shuf", "evta_shufy", "evta_cv", "evta_cvy", "evta_cvm", "evta_uv", "evta_uvy", "evta_sho", "evta_sha", "evta_shay", "evta_tm", "evta_tms", "evta_tmc", "evta_tall", "evta_tma", "evta_tallc",
     }:
         return False
@@ -17423,6 +17742,14 @@ async def _event_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if cmd == "evta_em":   # ⚙️ event settings menu
         text, markup = _event_menu_view(eid, ev)
         await send(text, markup)
+        return True
+
+    if cmd == "evta_pv":   # 👁 send every question to my DM (the menu stays as it is)
+        if not _event_has_items(ev):
+            await context.bot.send_message(uid, "📭 مفيش أسئلة.")
+        elif uid not in _EVENT_PREVIEWING:
+            _EVENT_PREVIEWING.add(uid)
+            _spawn_bg(_event_send_preview(context, uid, ev))
         return True
 
     if cmd == "evta_rvl":   # ⏩ reveal a timed event's results right now
@@ -21412,14 +21739,88 @@ async def _pdf_backfill(context, year: str, lecture_key: str, mids: list, chat_i
             print(f"PDF BACKFILL ERROR ({year} {mid}):", e)
     await save_quiz_poll_status(year)
 
+EVENT_PDF_BUTTON_TEXT = "📄 Generate event PDF"
+
+def _event_pdf_row(eid: str) -> list:
+    """[button] or [] when no PDF bot is set."""
+    return [_primary_button(EVENT_PDF_BUTTON_TEXT, f"pdfev:{eid}")] if PDF_BOT_USERNAME else []
+
+def _event_pdf_allowed(ev: dict, uid: int) -> bool:
+    """The PDF holds the answers: admins any time; students only once they're done and nothing is hidden."""
+    if ev.get("year") in _event_admin_years(uid):
+        return True
+    if get_year_class(uid) != ev.get("year") or _event_hidden(ev):
+        return False
+    if ev.get("group"):
+        return ev["group"].get("status") == "done"
+    return str(uid) in (ev.get("results") or {})
+
+def _event_pdf_items(ev: dict) -> list:
+    items, last_case = [], None
+    for kind, o in _event_items(ev):
+        img = (o.get("image") or {})
+        if kind == "w":
+            item = {"type": "written", "title": "" if o.get("untitled") else o.get("title", ""),
+                    "content": o.get("content", "")}
+            if img.get("file_id"):
+                hidden = img.get("spoiler") and not o.get("untitled")
+                item["answer_image" if hidden else "image"] = img["file_id"]
+        else:
+            item = {"type": "mcq", "q": o["question"], "options": list(o["options"]), "correct": o["correct"]}
+            key = _case_dedupe_key(o.get("case_group"), o.get("case")) if o.get("case") else None
+            text = [o["case"]] if o.get("case") and (key is None or key != last_case) else []
+            last_case = key
+            if o.get("description"):
+                text.append(o["description"])
+            if text:
+                item["case"] = "\n\n".join(text)
+            if img.get("file_id"):
+                item["image"] = img["file_id"]
+        items.append(item)
+    return items
+
+async def event_pdf_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """📄 Generate event PDF. Always continues in a NEW private message, so results / boards stay put."""
+    query = update.callback_query
+    uid = query.from_user.id
+    eid = query.data.split(":", 1)[1]
+    ev = EVENTS.get(eid)
+    if not PDF_BOT_USERNAME or not ev or not _event_has_items(ev):
+        await query.answer("⚠️ الـ Event ده مش متاح دلوقتي.", show_alert=True)
+    elif is_banned(uid) or not _event_pdf_allowed(ev, uid):
+        await query.answer("🔒 الـ PDF بيفتح لدفعة الـ Event بعد ما تخلصه ونتيجته تظهر.", show_alert=True)
+    elif PDF_FLOW.get(uid, {}).get("step") == "building":
+        await query.answer("في PDF بيتجهز دلوقتي، استنى ثواني.")
+    else:
+        try:
+            mid = await _screen(context, uid, uid, "📄 ...")
+        except Exception:
+            await query.answer("ابدأ البوت في الخاص الأول وجرب تاني.", show_alert=True)
+            raise ApplicationHandlerStop
+        private = query.message is not None and query.message.chat_id == uid
+        await query.answer(None if private else "بعتلك في الخاص 📄")
+        await _pdf_progress(context, uid, uid, mid)
+        admin = ev.get("year") in _event_admin_years(uid)
+        PDF_FLOW[uid] = {"year": "event", "key": eid, "step": "choose", "files": {}, "chat": uid, "msg": mid,
+                         "back": f"evta_em:{eid}" if admin else "back_home",
+                         "back_label": "⬅️ رجوع للـ Event" if admin else "🏠 Back to Home"}
+        await _pdf_design_menu(context, uid)
+    raise ApplicationHandlerStop
+
 async def _pdf_publish(context, year: str, lecture_key: str, user_id: int, flip: bool, files_in: dict, theme: str = "purple") -> None:
-    items, missing = _pdf_collect(year, lecture_key)
-    if missing:
-        await _pdf_backfill(context, year, lecture_key, missing, user_id)
+    if year == "event":   # lecture_key is the event id
+        ev = EVENTS[lecture_key]
+        if not _event_pdf_allowed(ev, user_id):   # e.g. the event was started again meanwhile
+            raise ValueError("event PDF not allowed")
+        items, name = _event_pdf_items(ev), ev["name"]
+    else:
         items, missing = _pdf_collect(year, lecture_key)
+        if missing:
+            await _pdf_backfill(context, year, lecture_key, missing, user_id)
+            items, missing = _pdf_collect(year, lecture_key)
+        name = QUIZ_INDEX[year][lecture_key].get("name", lecture_key)
     if not items:
         raise ValueError("no ready questions")
-    name = QUIZ_INDEX[year][lecture_key].get("name", lecture_key)
     buf, files = BytesIO(), {}
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         out = []
@@ -21537,7 +21938,7 @@ PDF_CAPTIONS = (
 )
 
 def _pdf_back(st: dict) -> list:
-    return [InlineKeyboardButton("⬅️ رجوع للمحاضرة", callback_data=st["back"])]
+    return [InlineKeyboardButton(st.get("back_label") or "⬅️ رجوع للمحاضرة", callback_data=st["back"])]
 
 async def _pdf_show(context, user_id: int, text: str, markup=None, new: bool = False) -> None:
     """Moves the student's PDF message to the next step (new=True: below files they just sent)."""
@@ -21552,6 +21953,8 @@ async def _pdf_fail(context, user_id: int) -> None:
 
 # key -> (button name, message id of the template PDF in the storage group, text colour theme in the PDF bot)
 PDF_DESIGNS = {
+    "quizician": ("The Quizician ✨", 8838, "green"),
+    "quizzy":    ("Quizzy! ✨",        8840, "green"),
     "arcane":   ("Arcane",       8434, "purple"),
     "grimoire": ("Grimoire",     8436, "red"),
     "circuit":  ("Circuit",      8440, "green"),
@@ -21559,6 +21962,7 @@ PDF_DESIGNS = {
     "arcade":   ("Arcade",       8438, "blue"),
     "eclipse":  ("Eclipse",      8442, "slate"),
 }
+PDF_GREEN_DESIGNS = ("quizician", "quizzy")   # shown first, as green buttons
 _DESIGN_FILE_IDS: dict = {}
 
 async def _design_file_id(context, key: str) -> str:
@@ -21589,7 +21993,12 @@ async def _pdf_callback(context, query) -> None:
     PDF_FLOW[user_id] = {"year": year, "key": lecture_key, "step": "choose", "files": {},
                          "chat": chat_id, "msg": message_id,
                          "back": f"lecture:{year}:{loc[0]}:{loc[1]}:{loc[2]}" if loc else "back_home"}
-    designs = [InlineKeyboardButton(name, callback_data=f"qpdf:{key}") for key, (name, _, _) in PDF_DESIGNS.items()]
+    await _pdf_design_menu(context, user_id)
+
+async def _pdf_design_menu(context, user_id: int) -> None:
+    designs = [_event_green_button(name, f"qpdf:{key}") if key in PDF_GREEN_DESIGNS
+               else InlineKeyboardButton(name, callback_data=f"qpdf:{key}")
+               for key, (name, _, _) in PDF_DESIGNS.items()]
     await _pdf_show(context, user_id, "حابب تغير الCover والFrame؟", InlineKeyboardMarkup(
         [designs[i:i + 2] for i in range(0, len(designs), 2)] + [
         [InlineKeyboardButton("هبعتهم بنفسي (كبير الفنانين)", callback_data="qpdf:own")],
@@ -24485,7 +24894,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_home(context, query.message.chat_id, user_id)
         return
 
-    if query.data in ("toggle_reactions", "toggle_auto_next", "toggle_randomize", "toggle_mix_written", "toggle_achievement_notifs", "toggle_spaced_repetition"):
+    if query.data in ("toggle_reactions", "toggle_auto_next", "toggle_randomize", "toggle_mix_written", "toggle_achievement_notifs", "toggle_spaced_repetition", "toggle_event_anon"):
         key = {
             "toggle_reactions": "reactions",
             "toggle_auto_next": "auto_next",
@@ -24493,6 +24902,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "toggle_mix_written": "mix_written",
             "toggle_achievement_notifs": "achievement_notifs",
             "toggle_spaced_repetition": "spaced_repetition",
+            "toggle_event_anon": "event_anon",
         }[query.data]
         page = 3 if key in ("reactions", "achievement_notifs") else 1
         entry = _get_settings_entry(user_id)
@@ -25382,6 +25792,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # own args, just stashed above) right away instead of waiting for
     # onboard_go, which a fully-onboarded user never taps.
     pending_payload = PENDING_LECTURE_LINK.pop(real_uid, None)
+    if pending_payload and await _open_setting_link(update, context, pending_payload):
+        return
     if pending_payload:
         preview = _any_quicklink_preview(pending_payload, real_uid)
         if preview:
@@ -25519,6 +25931,7 @@ SETTINGS_NOTES = {
     "toggle_mix_written":       "الأسئلة المقالية تتخلط وسط الـ MCQ.",
     "toggle_spaced_repetition": "السؤال اللي تغلط فيه يرجعلك بعد شوية (لازم Auto-Next).",
     "toggle_question_timer":    "وقت محدد لكل سؤال قبل ما يتقفل.",
+    "toggle_event_anon":        "أسئلة الـ Event اللايف تجيلك في الخاص.",
     # Notifications
     "toggle_reactions":          "كويزي يرد بإيموجي على رسايلك.",
     "toggle_zikr":               "ذكر كل ٧ أسئلة.",
@@ -25531,6 +25944,97 @@ SETTINGS_NOTES = {
     # Quizzes
     "search_pick_year": "دور على أي محتوى بكلمة.",
 }
+
+# Shareable setting links: https://t.me/<bot>?start=set_<button> ("settings_page:2" travels as "settings_page-2").
+# Only these buttons can be pressed from a link.
+SETTING_LINK_ACTIONS = frozenset({
+    "settings_page:1", "settings_page:2", "settings_page:3", "settings_page:4",
+    "edit_nickname", "toggle_new_buttons", "settings_year", "settings_uni",
+    "toggle_auto_next", "toggle_randomize", "toggle_mix_written", "toggle_spaced_repetition",
+    "toggle_question_timer", "toggle_event_anon",
+    "toggle_reactions", "toggle_zikr", "toggle_achievement_notifs", "toggle_daily_notifs",
+    "settings_about_us", "settings_support_us", "settings_adore",
+})
+_BOT_USERNAME = ""   # filled from context.bot the first time Settings is drawn
+
+def _here_link(data: str) -> str:
+    return f'<a href="https://t.me/{_BOT_USERNAME}?start=set_{data.replace(":", "-")}">هنا</a>'
+
+class _LinkQuery:
+    """Stands in for a button tap, so a link runs exactly the same code as the button."""
+    def __init__(self, user, message, data: str):
+        self.from_user, self.message, self.data = user, message, data
+
+    async def answer(self, *args, **kwargs):
+        pass
+
+    async def edit_message_text(self, text, **kwargs):
+        return await self.message.edit_text(text, **kwargs)
+
+    async def edit_message_reply_markup(self, reply_markup=None, **kwargs):
+        return await self.message.edit_reply_markup(reply_markup=reply_markup, **kwargs)
+
+async def _open_setting_link(update: Update, context: ContextTypes.DEFAULT_TYPE, payload: str) -> bool:
+    """False if `payload` isn't a setting link."""
+    data = payload[4:].replace("-", ":") if payload.startswith("set_") else ""
+    if data not in SETTING_LINK_ACTIONS:
+        return False
+    user = update.effective_user
+    AWAITING_NICKNAME.pop(user.id, None)
+    message = await context.bot.send_message(update.effective_chat.id, "⚙️")   # the screen the "button" sits on
+    proxy = SimpleNamespace(callback_query=_LinkQuery(user, message, data), effective_user=user,
+                            effective_chat=update.effective_chat, effective_message=message, message=None)
+    await button_handler(proxy, context)
+    return True
+
+def _settings_linked_html(user_id: int, page: int, text: str) -> str:
+    rich_buttons = bool(_get_settings_entry(user_id).get("new_buttons"))   # "New" style: buttons inside the message
+    titles = {0: "⚙️ الإعدادات", 1: "❓ Quiz polls", 2: "⚙️ General", 3: "🔔 Notifications", 4: "✨ Extras"}
+    out = [f"<h3>{titles.get(page, titles[0])}</h3>"]
+    if page == 2:   # current name / year / university
+        out.append("<p>" + html.escape(_plain(text.split("\n\n", 1)[1])).replace("\n", "<br>") + "</p>")
+    if page == 1 and get_spaced_repetition_enabled(user_id) and not get_auto_next_enabled(user_id):
+        out.append("<p>⚠️ لازم الـ Auto-Next يكون شغال عشان الـ Spaced Repetition تشتغل.</p>")
+
+    def _row(buttons) -> str:
+        cells = []
+        for b in buttons:
+            d = _rich_button(b, len(buttons))
+            style = f' style="{d["style"]}"' if d.get("style") else ""
+            cells.append(f'<tg-button type="callback_data"{style} data="{html.escape(b.callback_data)}">{html.escape(d["text"])}</tg-button>')
+        return '<tg-button-row align="center">' + "".join(cells) + "</tg-button-row>"
+
+    buttons = [b for row in settings_menu_keyboard(user_id, page).inline_keyboard for b in row]
+    nav = [b for b in buttons if b.callback_data in ("back_home", "settings_page:0")]
+    for b in buttons:
+        if b in nav:
+            continue
+        note = html.escape(SETTINGS_NOTES.get(b.callback_data, ""))
+        if rich_buttons:
+            out += [_row([b]), f"<p>{note} {_here_link(b.callback_data)}</p>"]
+        else:
+            out.append(f"<p><b>{html.escape(b.text)}</b><br>{note} {_here_link(b.callback_data)}</p>")
+    if rich_buttons and nav:
+        out += ["<hr/>", _row(nav)]
+    return "".join(out)
+
+async def _send_settings_linked(context, user_id: int, reply_target, edit: bool, page: int, text: str) -> None:
+    global _BOT_USERNAME
+    _BOT_USERNAME = context.bot.username
+    if not _get_settings_entry(user_id).get("new_buttons"):   # classic style: an ordinary message, no rich layout needed
+        body = _settings_linked_html(user_id, page, text)
+        for tag, plain in (("<h3>", "<b>"), ("</h3>", "</b>\n\n"), ("<p>", ""), ("</p>", "\n\n"), ("<br>", "\n")):
+            body = body.replace(tag, plain)
+        send = reply_target.edit_text if edit else reply_target.reply_text
+        await send(body.strip(), parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                   reply_markup=settings_menu_keyboard(user_id, page=page))
+        return
+    payload = {"chat_id": reply_target.chat_id,
+               "rich_message": {"html": _settings_linked_html(user_id, page, text),
+                                "is_rtl": True, "skip_entity_detection": True}}
+    if edit:
+        payload["message_id"] = reply_target.message_id
+    await _tg_rich_api(context.bot, "editMessageText" if edit else "sendRichMessage", payload)
 
 def _plain(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
@@ -25799,9 +26303,9 @@ def _build_previewtxt_sections() -> list[str]:
         "── MAIN MENU / SETTINGS BUTTON LABELS ──\n\n"
         "Main menu: 🦦 How To Use · Quizzes ⁉️ · 📊 My Stats · ⚙️ Settings · "
         "💥Daily Quiz💥 · 🧠 Mistakes Bank · 🏆 Leaderboard (→ 📅 Weekly / 🌍 Global) · 🎯 Custom Quiz\n\n"
-        "Settings (hub): ⚙️ General · ❓ Questions · 🔔 Notifications · ✨ Extras · 🏠 Back to Home\n\n"
-        "Settings → Questions: ⏭️ Auto-Next · 🔀 Randomize · 🔀 Mix Written · "
-        "🔁 Spaced Repetition · ⏱️ Question Timer · ⬅️ Back · 🏠 Back to Home\n\n"
+        "Settings (hub): ⚙️ General · ❓ Quiz polls · 🔔 Notifications · ✨ Extras · 🏠 Back to Home\n\n"
+        "Settings → Quiz polls: ⏭️ Auto-Next · 🔀 Randomize · 🔀 Mix Written · "
+        "🔁 Spaced Repetition · ⏱️ Question Timer · 🕶️ Anonymous in Events · ⬅️ Back · 🏠 Back to Home\n\n"
         "Settings → General: ✏️ Edit Nickname · 📚 Change Year · "
         "🎓 Set University · ⬅️ Back · 🏠 Back to Home\n\n"
         "Settings → Notifications: 🎭 Reactions · 📿 Zikr · 🏆 Achievement Alerts · 🔔 Daily Notification · "
@@ -29677,20 +30181,30 @@ async def _send_settings(context: ContextTypes.DEFAULT_TYPE, user_id: int, reply
         spaced_rep_on = get_spaced_repetition_enabled(user_id)
         auto_next_on  = get_auto_next_enabled(user_id)
         text = (
-            "❓ <b>الإعدادات — Questions</b>\n\n"
+            "❓ <b>الإعدادات — Quiz polls</b>\n\n"
             "⏭️ <b>Auto-Next</b>: الأسئلة تتبعت واحد واحد بدل ما تتبعت كلها مرة واحدة.\n"
             "🔀 <b>Randomize</b>: ترتيب الاختيارات في كل سؤال يتغير كل مرة (ترتيب الأسئلة نفسه ثابت).\n"
             "🔁 <b>Spaced Repetition</b>: بيعيد سؤال غلطت فيه بعد شوية (باختيارات متبدلة دايمًا) عشان يثبت في ذاكرتك."
             + ("\n⚠️ لازم الـ Auto-Next يكون شغال عشان الميزة دي تشتغل." if spaced_rep_on and not auto_next_on else "")
             + "\n⏱️ <b>Question Timer</b>: وقت محدد لكل سؤال قبل ما يتقفل تلقائي."
+            "\n🕶️ <b>Anonymous in Events</b>: لما تدوس LET'S GO في Event لايف، الأسئلة تجيلك هنا في الخاص."
         )
     elif page == 4:
         text = "✨ <b>الإعدادات — Extras</b>"
     else:
         text = "⚙️ <b>الإعدادات</b>\n\nاختار القسم:"
 
+    # every setting gets a «هنا» link that does exactly what its button does
+    try:
+        await _send_settings_linked(context, user_id, reply_target, edit, page, text)
+        return
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        print(f"SETTINGS: linked screen refused, showing the plain one: {e}")
+
     if _get_settings_entry(user_id).get("new_buttons"):
-        titles = {0: "⚙️ الإعدادات", 1: "❓ Questions", 2: "⚙️ General", 3: "🔔 Notifications", 4: "✨ Extras"}
+        titles = {0: "⚙️ الإعدادات", 1: "❓ Quiz polls", 2: "⚙️ General", 3: "🔔 Notifications", 4: "✨ Extras"}
         blocks = [{"type": "heading", "size": 2, "text": titles.get(page, titles[0])}]
         if page == 0:
             blocks.append({"type": "paragraph", "text": "اختار القسم:"})
@@ -31336,6 +31850,8 @@ app.add_handler(MessageReactionHandler(mirror_react, chat_id=MIRROR_GROUP_ID), g
 app.add_handler(CallbackQueryHandler(_event_group_ready_cb, pattern=r"^evgrd:"), group=-6)   # LET'S GO: anyone in the group, before every gate
 app.add_handler(CallbackQueryHandler(event_group_written_noop, pattern=r"^evgw:"), group=-6)   # the green/red name buttons do nothing
 app.add_handler(CallbackQueryHandler(event_group_written_verdict_cb, pattern=r"^evwr:"), group=-6)   # creator's ✅ / ❌ on a written answer
+app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, event_dm_written_reply), group=-6)
+app.add_handler(CallbackQueryHandler(event_pdf_cb, pattern=r"^pdfev:"), group=-6)   # 📄 event PDF (also tapped in the group)
 app.add_handler(CallbackQueryHandler(event_group_written_next_cb, pattern=r"^evwn:"), group=-6)      # creator's ➡️ Next image
 app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, event_group_written_reply), group=-6)   # ✍️ answers to a written question in a live group event
 app.add_handler(CommandHandler("time",             time_cmd))
