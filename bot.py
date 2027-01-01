@@ -14146,7 +14146,13 @@ def _event_group_ready_text(ev: dict) -> str:
     return f"{desc}\n\n{quizzy_block(QUIZZY_READY_ART, 'ARE YOU READY?!')}"
 
 EVENTS_CHANNEL_URL = "https://t.me/TheQuizicianEvents"
-EVENTS_CHANNEL_BUTTON = "شاركنا من هنا ❤️‍🔥❤️‍🔥"
+EVENTS_CHANNEL_BUTTON = "شـــــاركــــــنـــــا مـــــن هــــــنــــــــا"
+_READY_BUTTON_ROOM = 1600   # a group bubble is narrower than a private one: more padding pushes the label off centre
+
+def _ready_label(label: str) -> str:
+    """The label with equal invisible padding on both sides, so it sits in the middle of a wide button."""
+    pad = _blank_pad((_READY_BUTTON_ROOM - _text_width(label)) / 2)
+    return f"{pad}{label}{pad[::-1]}"
 
 def _event_group_ready_markup(eid: str, n: int, go: bool = True) -> InlineKeyboardMarkup:
     """Ordinary keyboard under the message: only used if Telegram refuses the rich message."""
@@ -14207,8 +14213,8 @@ def _event_ready_blocks(ev: dict, eid: str, n: int, go: bool = True) -> list:
     parser.flush()
     buttons = []
     if go:
-        buttons.append({"text": _wide(f"LET'S GO ({n})"), "style": "success", "callback_data": f"evgrd:{eid}"})
-    buttons.append({"text": _wide(EVENTS_CHANNEL_BUTTON), "style": "primary", "url": EVENTS_CHANNEL_URL})
+        buttons.append({"text": _ready_label(f"LET'S GO ({n})"), "style": "success", "callback_data": f"evgrd:{eid}"})
+    buttons.append({"text": _ready_label(EVENTS_CHANNEL_BUTTON), "style": "primary", "url": EVENTS_CHANNEL_URL})
     return parser.blocks + [{"type": "buttons", "buttons": [b], "align": "center"} for b in buttons]
 
 async def _event_ready_send(context, eid: str, ev: dict) -> tuple:
@@ -21953,8 +21959,8 @@ async def _pdf_fail(context, user_id: int) -> None:
 
 # key -> (button name, message id of the template PDF in the storage group, text colour theme in the PDF bot)
 PDF_DESIGNS = {
-    "quizician": ("The Quizician ✨", 8838, "green"),
-    "quizzy":    ("Quizzy! ✨",        8840, "green"),
+    "quizician": ("The Quizician ✨", 8838, "purple"),
+    "quizzy":    ("Quizzy! ✨",        8840, "purple"),
     "arcane":   ("Arcane",       8434, "purple"),
     "grimoire": ("Grimoire",     8436, "red"),
     "circuit":  ("Circuit",      8440, "green"),
